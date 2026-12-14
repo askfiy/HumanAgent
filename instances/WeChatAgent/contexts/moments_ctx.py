@@ -221,23 +221,55 @@ class MomentNotificationWatcher:
                     continue
                 pending.append((r, cm, key))
 
+        # Group multiple unseen comments from the same (post, commenter) into ONE notification
+        grouped: dict[tuple[str, str], tuple[dict[str, Any], list[dict[str, Any]], list[str]]] = {}
         for post_row, cm, key in pending:
+            sid = str(post_row.get("sns_id") or post_row.get("id") or "").strip()
             c_user = str(cm.get("username") or "").strip()
-            # If currently in active burst DM with this commenter, wait until next tick instead of colliding
-            if c_user and self.engine.is_chat_busy(c_user, quiet_sec=18.0):
+            if c_user and self.engine.is_chat_busy(c_user, quiet_sec=25.0):
                 continue
-            self._seen_keys.add(key)
-            self._save_state()
-            await self._handle_new_comment(post_row, cm)
+            gk = (sid, c_user or str(cm.get("nickname") or ""))
+            if gk not in grouped:
+                grouped[gk] = (post_row, [], [])
+            grouped[gk][1].append(cm)
+            grouped[gk][2].append(key)
 
-    async def _handle_new_comment(self, post_row: dict[str, Any], cm: dict[str, Any]) -> None:
+        for post_row, cms, keys in grouped.values():
+            for k in keys:
+                self._seen_keys.add(k)
+            self._save_state()
+            await self._handle_new_comments(post_row, cms)
+
+    async def _handle_new_comments(self, post_row: dict[str, Any], cms: list[dict[str, Any]]) -> None:
+        if not cms:
+            return
+        cm0 = cms[-1]
         sid = str(post_row.get("sns_id") or post_row.get("id") or "").strip()
         post_txt = str(post_row.get("content") or "").strip()[:100]
-        c_user = str(cm.get("username") or "").strip()
-        c_nick = str(cm.get("nickname") or c_user or "好友").strip()
-        c_txt = str(cm.get("content") or cm.get("text") or "").strip()
+        c_user = str(cm0.get("username") or "").strip()
+        c_nick = str(cm0.get("nickname") or c_user or "好友").strip()
+        new_lines = [str(c.get("content") or c.get("text") or "").strip() for c in cms if str(c.get("content") or c.get("text") or "").strip()]
+        c_txt = "；".join(new_lines)
 
-        logger.info("Detected new Moment comment on sns_id=%s from %s: %s", sid, c_nick, c_txt[:60])
+        # Build full recent comment thread so she can tell whether commenter is talking to her or another friend
+        all_cms = [c for c in (post_row.get("comments") or []) if isinstance(c, dict)][-10:]
+        thread_lines = []
+        for c in all_cms:
+            nm = str(c.get("nickname") or c.get("username") or "好友").strip()
+            ct = str(c.get("content") or c.get("text") or "").strip()[:80]
+            if ct:
+                thread_lines.append(f"- {nm}：{ct}")
+        thread_txt = "\n".join(thread_lines) if thread_lines else "（仅此一条评论）"
+
+        # Recent DM context with this commenter to avoid repeating or colliding with just-sent messages
+        dm_msgs = self.engine.mem.get_short_messages(c_user, limit=6) if c_user else []
+        recent_dm = (
+            "\n".join(f"[{m.get('time', '')}] {m.get('sender_name', '')}: {str(m.get('text', ''))[:80]}" for m in dm_msgs)
+            if dm_msgs
+            else "（近期无私聊）"
+        )
+
+        logger.info("Detected %d new Moment comment(s) on sns_id=%s from %s: %s", len(cms), sid, c_nick, c_txt[:60])
         await self.engine.mem.append_raw_note(
             "moment_comment_in",
             f"「{c_nick}」评论了我的朋友圈「{post_txt[:40]}」：「{c_txt}」",
@@ -275,6 +307,8 @@ class MomentNotificationWatcher:
             sid=sid,
             post_txt=post_txt,
             c_txt=c_txt,
+            thread_txt=thread_txt,
+            recent_dm=recent_dm,
         )
         agent = Agent(
             name="MomentReplyAgent",

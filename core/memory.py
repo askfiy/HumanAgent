@@ -689,11 +689,11 @@ class MemorySystem:
 
         now_txt = self.read_now()
         if now_txt:
-            parts.append(f"### 你此刻在做什么（now.md）\n{now_txt}")
+            parts.append(f"### 你此刻在做什么（now.md，仅供心里有数；刚在聊天里提过的细节不要重复说）\n{now_txt}")
 
         td_sum = self.read_today_summary()
         if td_sum:
-            parts.append(f"### 今天稍早聊过与发生过的事（today_summary.md）\n{td_sum}")
+            parts.append(f"### 今天稍早聊过与发生过的事（today_summary.md，背景记忆，已翻篇的事绝不旧事重提或再说一遍）\n{td_sum}")
 
         media_txt = self._format_recent_media()
         if media_txt:
