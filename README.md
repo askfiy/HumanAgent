@@ -112,15 +112,19 @@ python instances/WeChatAgent/run.py --compile-now
 
 ### 4. 完整微信模式（可选接入本地网关 / 语音 / 生图）
 
-完整模式需要对应的本地 HTTP/WebSocket 服务（默认端口可在 `config.yaml` 修改）：
+完整模式通过标准 HTTP / WebSocket 协议与外部服务解耦（端口可在 `config.yaml` 修改）。**三项服务均完全可选**——未启动语音或生图时，Agent 仍可正常以纯文字 + 完整记忆运行。
 
-| 服务 | 默认地址 | 用途（均可按需关闭） |
-| --- | --- | --- |
-| WeChat V4 网关 | `http://127.0.0.1:18080` (`ws://.../ws`) | 收发微信消息、图片、语音、朋友圈读写与互动 |
-| 本地语音服务 | `http://127.0.0.1:18081` | `/asr` 语音转文字、`/tts` 文本转自然语音条 |
-| 本地生图服务 | `http://127.0.0.1:18082` | `/generate` 结合实时天气/昼夜/当日穿搭出图 |
+| 服务 | 默认地址 | 适配版本 / 推荐实现 | 核心接口 |
+| --- | --- | --- | --- |
+| **WeChat V4 网关** | `http://127.0.0.1:18080`<br>`ws://127.0.0.1:18080/ws` | **PC 微信 V4（实测 `4.2.0.12` / `4.1.15.56`）**<br>可替换为任意实现 `ChannelProtocol` 的通道（QQ / Telegram / 飞书等） | `/ws` 实时消息推送、`/api/status`、`/api/send`、`/api/send_image`、`/api/send_voice`、`/api/contacts`、`/api/chatroom_members`、`/api/add_friend`、`/api/moments`、`/api/send_moment`、`/api/interact_moment` |
+| **本地语音服务** | `http://127.0.0.1:18081` | 推荐 `SenseVoiceSmall`（ASR）+ `ChatTTS`（TTS） | `GET /health`、`POST /asr`、`POST /tts` |
+| **本地生图服务** | `http://127.0.0.1:18082` | 推荐 `Z-Image-Turbo`（`stable-diffusion.cpp` / 8GB 显存可跑，闲时 0 显存）或云端图生图 API | `GET /health`、`POST /generate` |
 
-就绪后直接运行：
+> **WeChat 4.2.0.12 实测能力说明**
+> - **已完整支持**：私聊/群聊文本、收发图片、收发语音条、引用与链接卡片解析、新成员入群欢迎、群聊加好友与自动通过好友申请、实时读朋友圈（含点赞与评论区）、发朋友圈（支持 1~3 图，底层最高 9 图）。
+> - **朋友圈直接赞评**：依赖网关对具体微信版本的原生互动适配（如 `4.1.15.56`）；若在 `4.2.0.12` 等未开放原生回评的版本上监听到熟人新评论，会自动优雅降级为私聊自然回应，不会报错卡死。
+
+服务就绪后直接运行：
 
 ```bash
 python instances/WeChatAgent/run.py
