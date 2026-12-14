@@ -1,0 +1,30 @@
+# Python & Virtual Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.tmp
+*.log
+*.prev.*
+
+# Secrets & Environment files
+.env
+.env.*
+*secrets*.json
+!*secrets*.example.json
+
+# Runtime memory, private chat logs, personal wikis, and dynamic state
+instances/*/data/*
+!instances/*/data/llm_secrets.example.json

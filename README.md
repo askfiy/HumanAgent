@@ -1,0 +1,149 @@
+# Human-Agent
+
+一个**像真实人类一样活在社交软件里的自主 AI Agent 微内核框架**，内置完整可运行的 **`WeChatAgent`（崔晓晓）** 参考实例。
+
+基于 [`openai-agents`](https://github.com/openai/openai-agents-python) SDK 构建：内核对人设、聊天平台、语音和生图完全解耦；所有通道（WeChat / CLI）、现实感知（时钟/节令/实时天气/双轨随机世界事件/动态每日穿搭/朋友圈）、动作插件（拍照/语音/朋友圈/主动找人/联网搜索）和外部 MCP 服务均可即插即用。
+
+---
+
+## 核心特性
+
+- **微内核 + 全外挂插件架构**：`core/` 不含任何具体人设、城市或 IM 硬编码，通过 `ChannelProtocol` / `ContextProtocol` / `ActionProtocol` / `VoiceProviderProtocol` / `ImageProviderProtocol` 灵活扩展，同时原生支持标准 **MCP Server**（`stdio` / `streamable-http`）。
+- **透明白盒 Markdown 记忆系统（无黑盒向量库）**：
+  - `raw/YYYY/MM/DD.jsonl`：不可变原始聊天与事件底稿，支持关键词/日期全文反查（`recall_memory`）；
+  - `today_summary.md` + `recent_media.json`：日内滚动前情摘要与最近 20 条收发图片队列，消除日内失忆；
+  - `timeline/YYYY/MM/DD.md` + 逐级 `INDEX.md`：每晚自动归档的三层日期时间线；
+  - `wiki/people/<人名>.md`：**三层人物印象卡**（`此刻温度` + `关系脉络` + `长期底色与稳定认知`），只沉淀真实印象与关系温度，不记老妈子流水账、也不因近因覆盖洗掉旧底色。
+- **自主生物钟与动态生活节拍**：`LifeScheduler` 根据 `now.md` 里的自主唤醒时间运行，睡眠时段零 Token 消耗；日常可自主推进作息、发朋友圈（支持 1~3 图）、刷朋友圈与主动私聊熟人。
+- **双轨场景感知世界导演（`WorldEventsContext`）**：
+  - `daily` 轨：上班/居家独处时低频生成真实生活微事件（测试提 bug、猫咪拆家、天气偶遇等）；
+  - `scene` 轨：外出约会、看演出、吃火锅、逛街等活跃现场自动切入高频微事件，结合当下聊天上下文让现场活起来。
+- **实时天气驱动每日穿搭（`DailyOutfitStore`）**：跨天自动根据所在城市实时温度、体感与降水，由 LLM 动态生成当天穿搭并锁定全天（聊天与拍照单一真源，7 天防撞衫）。
+- **热重载 YAML Prompt 体系**：所有内核与实例 Prompt 模板全部抽离到 `core/prompts.yaml` 与 `instances/WeChatAgent/prompts.yaml`，保存即生效，无需改 Python 代码。
+- **全拟人聊天细节**：多条连发智能防抖、新消息打断重思考、自然分气泡（1~3 条）、可选延时「回马枪」补句、群聊静默判定（`[SILENT]`）、生熟分明的真实边界感。
+
+---
+
+## 目录结构
+
+```text
+human-agent/
+├── core/                           # 通用微内核（零人设 / 零 IM 硬编码）
+│   ├── engine.py                   # 对话引擎、并发防抖、工具装配、自主唤醒
+│   ├── memory.py                   # 白盒 Markdown 记忆库 + 全文 recall_memory
+│   ├── compiler.py                 # 后台 WikiDelta / 夜间 DailyCompile / WikiLint
+│   ├── scheduler.py                # 自主生物钟调度器（零无效轮询）
+│   ├── llm_factory.py              # OpenAI 兼容模型工厂（支持多模型分工与降级）
+│   ├── prompts.py                  # 热重载 YAML PromptStore
+│   ├── prompts.yaml                # 内核级 Prompt 模板
+│   ├── sanitizer.py                # 输出清洗与气泡拆分
+│   └── protocols.py                # Channel / Context / Action / Provider 协议定义
+│
+├── instances/
+│   └── WeChatAgent/                # 参考实例：26 岁杭州前端女生「崔晓晓」
+│       ├── run.py                  # 实例装配与启动入口
+│       ├── AGENTS.md               # 极简人设卡片（可直接替换为你自己的角色）
+│       ├── config.yaml             # 模型、城市经纬度、插件开关与 MCP 配置
+│       ├── prompts.yaml            # 实例级 Prompt 与节令/拍照模板（支持覆盖内核）
+│       ├── channels/               # wechat_v4.py (微信网关) / cli.py (离线试聊)
+│       ├── contexts/               # 时钟节令 / 实时天气 / 朋友圈感知+评论监听 / 世界导演
+│       ├── actions/                # 拍照+AI穿搭 / 朋友圈发赞评 / 主动找人 / 语音 / 搜索
+│       ├── providers/              # 本地语音 (ASR/TTS) 与本地生图 HTTP Provider
+│       ├── assets/refs/            # entities.yaml 视觉设定与示例参考图
+│       └── data/                   # 运行时数据目录（已被 .gitignore 保护，不入库）
+│           └── llm_secrets.example.json
+│
+├── requirements.txt
+├── .gitignore
+└── README.md
+```
+
+---
+
+## 快速开始
+
+### 1. 安装依赖（推荐 Python 3.11+）
+
+```bash
+python -m venv .venv
+# Windows PowerShell
+.\.venv\Scripts\Activate.ps1
+# macOS / Linux
+# source .venv/bin/activate
+
+pip install -r requirements.txt
+```
+
+### 2. 配置模型与 API Key
+
+复制密钥模板并填入你的 OpenAI 兼容接口 Key：
+
+```bash
+cp instances/WeChatAgent/data/llm_secrets.example.json instances/WeChatAgent/data/llm_secrets.json
+```
+
+编辑 `instances/WeChatAgent/data/llm_secrets.json`：
+
+```json
+{
+  "api_key": "sk-your-api-key"
+}
+```
+
+按需调整 `instances/WeChatAgent/config.yaml` 中的 `base_url`、`model`、`vision_model`、`compiler_model` 以及 `location`（城市名与经纬度）。
+
+### 3. 本地命令行试聊（零外部服务依赖，1 分钟跑通）
+
+无需微信、语音或生图服务，直接体验完整记忆、动态天气、穿搭与人格：
+
+```bash
+python instances/WeChatAgent/run.py --cli
+```
+
+其他实用命令：
+
+```bash
+# 手动触发一次自主闲置唤醒（更新 now.md / 世界事件 / 决定是否发朋友圈或找人）
+python instances/WeChatAgent/run.py --idle-once
+
+# 手动运行当日记忆归档与三层时间线编译
+python instances/WeChatAgent/run.py --compile-now
+```
+
+### 4. 完整微信模式（可选接入本地网关 / 语音 / 生图）
+
+完整模式需要对应的本地 HTTP/WebSocket 服务（默认端口可在 `config.yaml` 修改）：
+
+| 服务 | 默认地址 | 用途（均可按需关闭） |
+| --- | --- | --- |
+| WeChat V4 网关 | `http://127.0.0.1:18080` (`ws://.../ws`) | 收发微信消息、图片、语音、朋友圈读写与互动 |
+| 本地语音服务 | `http://127.0.0.1:18081` | `/asr` 语音转文字、`/tts` 文本转自然语音条 |
+| 本地生图服务 | `http://127.0.0.1:18082` | `/generate` 结合实时天气/昼夜/当日穿搭出图 |
+
+就绪后直接运行：
+
+```bash
+python instances/WeChatAgent/run.py
+```
+
+Windows 用户也可直接使用 `instances/WeChatAgent/start.ps1` / `stop.ps1` 一键启停（加 `-Cli` 进入离线试聊模式）。
+
+---
+
+## 定制你自己的角色 / 实例
+
+1. **换人设**：修改 `instances/WeChatAgent/AGENTS.md`（建议保持在 10 行以内，清晰自然效果最好）；
+2. **换城市与作息**：修改 `config.yaml` 的 `location`（`city`、`lat`、`lon`、`timezone`）和 `self_name` / `aliases`；
+3. **调对话与记忆风格**：直接编辑 `core/prompts.yaml` 或 `instances/WeChatAgent/prompts.yaml`（支持热重载，无需重启即可生效）；
+4. **挂载 MCP 工具**：在 `config.yaml` 的 `mcp_servers:` 下添加任意标准 `stdio` 或 `http` MCP Server 即可自动注入给 Agent 调用。
+
+---
+
+## 隐私与安全说明
+
+- `.gitignore` 已默认屏蔽 `instances/*/data/*`（仅保留 `llm_secrets.example.json`），确保你的 **API Key、私人聊天记录（`raw/`）、好友 wxid、个人 Wiki 日记与运行时状态绝不会误传到仓库**；
+- 内核默认调用 `set_tracing_disabled(True)`，不会将本地私聊上报至云端 Tracing。
+
+## License
+
+MIT

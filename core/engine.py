@@ -1,0 +1,825 @@
+"""Generic Human-Agent Micro-Kernel powered by openai-agents SDK.
+
+Zero hardcoded persona, zero hardcoded IM logic, zero bot self-awareness.
+All Channels, Contexts, Actions, Tools, and MCP servers are registered externally.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import logging
+import random
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from agents import Agent, FunctionTool, ModelSettings, Runner
+from agents.agent import StopAtTools
+from PIL import Image
+from agents.mcp import MCPServerStdio, MCPServerStreamableHttp
+
+from .compiler import WikiCompiler
+from .llm_factory import LLMRuntime
+from .memory import MemorySystem, now_dt
+from .prompts import CORE_PROMPTS_PATH, PromptStore
+from .sanitizer import clean_speech, split_bubbles
+from .protocols import (
+    ActionProtocol,
+    ActionResult,
+    Attachment,
+    ChannelProtocol,
+    ContextProtocol,
+    InboundEvent,
+    VoiceProviderProtocol,
+)
+
+logger = logging.getLogger("human_agent.engine")
+
+_IMAGE_REF_CUE_RE = re.compile(
+    r"(?:这张图|那张图|图里|图上|图片|照片里|照片上|原图|拍得|拍的|上面写着|字写着|右下角|左下角|背景里|放大看|看清)",
+    flags=re.I,
+)
+
+
+def _shrink_data_url(raw_b64: str, max_side: int = 768, quality: int = 80) -> str:
+    """Compresses large inbound WeChat images to <=768px JPEG (~50KB) so vision & chat APIs stay fast."""
+    s = (raw_b64 or "").strip()
+    if not s:
+        return ""
+    b64_part = s.split(",", 1)[1] if s.startswith("data:") and "," in s else s
+    try:
+        raw = base64.b64decode(b64_part)
+        im = Image.open(io.BytesIO(raw)).convert("RGB")
+        im.thumbnail((max_side, max_side))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=quality)
+        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return s if s.startswith("data:") else f"data:image/jpeg;base64,{s}"
+
+
+class HumanAgentEngine:
+    def __init__(
+        self,
+        *,
+        agents_path: Path | None = None,
+        background_path: Path | None = None,
+        system_path: Path | None = None,
+        prompts_path: Path | None = None,
+        memory: MemorySystem,
+        llm: LLMRuntime,
+        self_display_name: str = "我",
+        bot_aliases: list[str] | None = None,
+    ) -> None:
+        self.agents_path = Path(agents_path or background_path or "AGENTS.md")
+        self.background_path = self.agents_path  # backwards-compatible alias
+        self.system_path = Path(system_path) if system_path else None
+        self.prompts = PromptStore(CORE_PROMPTS_PATH, prompts_path)
+        self.mem = memory
+        self.llm = llm
+        self.compiler = WikiCompiler(memory, llm, prompts=self.prompts)
+        self.self_display_name = self_display_name
+        self.bot_aliases = [a for a in (bot_aliases or []) if a]
+
+        self.channel: ChannelProtocol | None = None
+        self.voice_provider: VoiceProviderProtocol | None = None
+        self.contexts: list[ContextProtocol] = []
+        self.actions: dict[str, ActionProtocol] = {}
+        self._mcp_configs: list[dict[str, Any]] = []
+        self._mcp_servers: list[Any] = []
+
+        # Per-chat concurrency, debounce, and non-swallowing queue
+        self._ingest_locks: dict[str, asyncio.Lock] = {}
+        self._chat_locks: dict[str, asyncio.Lock] = {}
+        self._chat_versions: dict[str, int] = {}
+        self._unreplied: dict[str, list[dict[str, Any]]] = {}
+        self._batch_first_ts: dict[str, float] = {}
+        self._pending_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._delta_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._turns_since_delta: dict[str, int] = {}
+        self._retry_counts: dict[str, int] = {}
+
+    # ── External Registration APIs ──
+
+    def register_channel(self, channel: ChannelProtocol) -> None:
+        self.channel = channel
+
+    def set_voice_provider(self, provider: VoiceProviderProtocol) -> None:
+        self.voice_provider = provider
+
+    def register_context(self, ctx: ContextProtocol) -> None:
+        self.contexts.append(ctx)
+
+    def register_action(self, action: ActionProtocol) -> None:
+        self.actions[action.name] = action
+
+    def register_mcp(self, cfg: dict[str, Any]) -> None:
+        self._mcp_configs.append(cfg)
+
+    async def start_mcp_servers(self) -> None:
+        for cfg in self._mcp_configs:
+            kind = str(cfg.get("type") or "stdio").lower()
+            name = str(cfg.get("name") or "mcp")
+            try:
+                if kind == "stdio":
+                    srv = MCPServerStdio(
+                        name=name,
+                        params={
+                            "command": str(cfg["command"]),
+                            "args": list(cfg.get("args") or []),
+                            "env": dict(cfg.get("env") or {}) or None,
+                        },
+                    )
+                else:
+                    srv = MCPServerStreamableHttp(
+                        name=name,
+                        params={"url": str(cfg["url"]), "headers": dict(cfg.get("headers") or {}) or None},
+                    )
+                await srv.connect()
+                self._mcp_servers.append(srv)
+                logger.info("Connected external MCP server: %s (%s)", name, kind)
+            except Exception as e:
+                logger.warning("Failed to connect MCP server %s: %r", name, e)
+
+    async def stop_mcp_servers(self) -> None:
+        for srv in self._mcp_servers:
+            try:
+                await srv.cleanup()
+            except Exception:
+                pass
+        self._mcp_servers.clear()
+
+    # ── Helpers for live hot-read awareness ──
+
+    def read_agents(self) -> str:
+        if self.agents_path.exists():
+            return self.agents_path.read_text(encoding="utf-8").strip()
+        return ""
+
+    def read_background(self) -> str:
+        """Backwards-compatible alias for read_agents()."""
+        return self.read_agents()
+
+    def build_static_prefix(self) -> str:
+        """Static top-of-prompt prefix (AGENTS.md + optional SYSTEM.md) kept stable for LLM Prompt Prefix Caching."""
+        blocks = [self.read_agents()]
+        if self.system_path and self.system_path.exists():
+            sys_txt = self.system_path.read_text(encoding="utf-8").strip()
+            if sys_txt:
+                blocks.append(sys_txt)
+        return "\n\n".join(b for b in blocks if b)
+
+    async def gather_contexts(self, env: dict[str, Any]) -> str:
+        blocks: list[str] = []
+        for ctx in self.contexts:
+            try:
+                txt = await ctx.get_text(env)
+                if txt and txt.strip():
+                    blocks.append(txt.strip())
+            except Exception as e:
+                logger.debug("Context %s failed: %r", ctx.name, e)
+        return "\n".join(blocks)
+
+    def _build_kernel_tools(
+        self,
+        *,
+        scope: str,
+        env: dict[str, Any],
+        collected_attachments: list[Attachment],
+        flags: dict[str, Any],
+    ) -> list[FunctionTool]:
+        tools: list[FunctionTool] = []
+
+        # 1. Built-in recall_memory
+        async def _recall(ctx: Any, args_json: str) -> str:
+            args = json.loads(args_json or "{}")
+            return self.mem.recall(
+                str(args.get("target") or ""),
+                date_filter=str(args.get("date") or ""),
+            )
+
+        tools.append(
+            FunctionTool(
+                name="recall_memory",
+                description=(
+                    "翻看过去的记忆：支持按事件/话题关键词全文反查哪天几点聊过什么（如 '钩针'、'北高峰'、'健身'），"
+                    "也支持按日期查当天记录（如 '2026-12-13' 或 '2026-12'）、按人名/群名查档案、或查跨月总览 'timeline/INDEX.md'。"
+                ),
+                params_json_schema={
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "string",
+                            "description": "关键词（事件/物品/话题）、日期(YYYY-MM-DD/YYYY-MM)、人名/群名、或路径(如 timeline/INDEX.md)",
+                        },
+                        "date": {
+                            "type": "string",
+                            "description": "可选：限定只搜某天(YYYY-MM-DD)或某月(YYYY-MM)",
+                        },
+                    },
+                    "required": ["target"],
+                },
+                on_invoke_tool=_recall,
+                strict_json_schema=False,
+            )
+        )
+
+        # 2. Built-in update_now (LLM maintains her own 4-line live awareness & self-scheduled wake clock)
+        async def _update_now(ctx: Any, args_json: str) -> str:
+            args = json.loads(args_json or "{}")
+            flags["updated_now"] = True
+            return await self.mem.update_now(
+                current=str(args.get("current") or "发会儿呆"),
+                done_append=str(args.get("done_append") or ""),
+                next_plan=str(args.get("next_plan") or ""),
+                next_check_minutes=int(args.get("next_check_minutes") or 40),
+                going_to_sleep=bool(args.get("going_to_sleep", False)),
+            )
+
+        tools.append(
+            FunctionTool(
+                name="update_now",
+                description="更新你此刻在做什么、刚做完什么、待会儿打算干嘛，以及大概多少分钟后再看手机",
+                params_json_schema={
+                    "type": "object",
+                    "properties": {
+                        "current": {"type": "string", "description": "此刻在哪、正在做什么（简短一句白话）"},
+                        "done_append": {"type": "string", "description": "可选：刚完成翻篇的事，记下后就不会重复做"},
+                        "next_plan": {"type": "string", "description": "待会儿想做什么"},
+                        "next_check_minutes": {"type": "integer", "description": "大概多少分钟后再看手机（15~120）"},
+                        "going_to_sleep": {"type": "boolean", "description": "如果准备睡觉设 true"},
+                    },
+                    "required": ["current"],
+                },
+                on_invoke_tool=_update_now,
+                strict_json_schema=False,
+            )
+        )
+
+        # 2.5 Optional spontaneous "回马枪" afterthought (chat scope only; auto-cancelled if user replies first!)
+        if scope == "chat":
+            async def _afterthought(ctx: Any, args_json: str) -> str:
+                args = json.loads(args_json or "{}")
+                txt = clean_speech(str(args.get("text") or ""))
+                delay = max(12.0, min(40.0, float(args.get("delay_seconds") or 18.0)))
+                if txt:
+                    flags["afterthought"] = (txt, delay)
+                return "好的，如果对方没先回话，过一会儿会顺手补发这句"
+
+            tools.append(
+                FunctionTool(
+                    name="send_afterthought",
+                    description="极偶尔使用：发完主回复后，过十几秒突然又想起半句小补充（如果对方已经先回消息会自动取消不发）。",
+                    params_json_schema={
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string", "description": "过十几秒想补发的极短半句（4~16字）"},
+                            "delay_seconds": {"type": "integer", "description": "延迟秒数（15~35）"},
+                        },
+                        "required": ["text"],
+                    },
+                    on_invoke_tool=_afterthought,
+                    strict_json_schema=False,
+                )
+            )
+
+        # 3. All externally registered Actions matching this scope
+        for act in self.actions.values():
+            if scope not in act.scopes:
+                continue
+            if not act.is_available():
+                continue
+
+            def _make_handler(a: ActionProtocol):
+                async def _invoke(ctx: Any, args_json: str) -> str:
+                    try:
+                        parsed = json.loads(args_json or "{}")
+                    except Exception:
+                        parsed = {}
+                    res: ActionResult = await a.run(parsed, env)
+                    if res.attachments:
+                        collected_attachments.extend(res.attachments)
+                    if res.side_effects:
+                        flags.update(res.side_effects)
+                    return res.text or ("完成" if res.ok else "暂时没成")
+                return _invoke
+
+            tools.append(
+                FunctionTool(
+                    name=act.name,
+                    description=act.description,
+                    params_json_schema=act.input_schema or {"type": "object", "properties": {}},
+                    on_invoke_tool=_make_handler(act),
+                    strict_json_schema=False,
+                )
+            )
+        return tools
+
+    # ── Queue & Concurrency Management (Zero Message Swallowing!) ──
+
+    def _ingest_lock(self, chat_id: str) -> asyncio.Lock:
+        return self._ingest_locks.setdefault(chat_id, asyncio.Lock())
+
+    def _chat_lock(self, chat_id: str) -> asyncio.Lock:
+        return self._chat_locks.setdefault(chat_id, asyncio.Lock())
+
+    def is_chat_busy(self, chat_id: str, *, quiet_sec: float = 180.0) -> bool:
+        if chat_id in self._unreplied or self._chat_lock(chat_id).locked():
+            return True
+        c = (self.mem._meta.get("chats") or {}).get(chat_id) or {}
+        last_live = max(float(c.get("last_user_ts") or 0.0), float(c.get("last_bot_ts") or 0.0))
+        return (time.time() - last_live) < quiet_sec
+
+    def _consume_snapshot(self, chat_id: str, count: int) -> bool:
+        """Consumes ONLY the exact `count` messages already processed; preserves newer arrivals."""
+        buf = self._unreplied.get(chat_id)
+        if not buf:
+            self._unreplied.pop(chat_id, None)
+            self._batch_first_ts.pop(chat_id, None)
+            return False
+        rem = buf[max(0, count):]
+        if rem:
+            self._unreplied[chat_id] = rem
+            self._batch_first_ts[chat_id] = time.time()
+            return True
+        self._unreplied.pop(chat_id, None)
+        self._batch_first_ts.pop(chat_id, None)
+        return False
+
+    # ── Inbound Message Entrypoint ──
+
+    async def on_inbound_event(self, ev: InboundEvent) -> None:
+        chat_id = ev.chat_id
+        if not chat_id:
+            return
+        ver = self._chat_versions.get(chat_id, 0) + 1
+        self._chat_versions[chat_id] = ver
+
+        # Immediately ingest & persist raw media/text so nothing is ever lost
+        await self._ingest_event(ev)
+        await self.mem.postpone_wake_after_chat(min_minutes=10)
+
+        # Cancel ONLY the pending debounce sleep timer (NEVER cancel an already-running LLM turn!)
+        old = self._pending_tasks.get(chat_id)
+        if old and not old.done():
+            old.cancel()
+
+        wait_sec = random.uniform(1.8, 2.8) if ev.is_group else random.uniform(1.6, 2.5)
+        if ev.kind == "group_join":
+            wait_sec = 1.0
+
+        async def _debounce_timer() -> None:
+            try:
+                await asyncio.sleep(wait_sec)
+            except asyncio.CancelledError:
+                return
+            self._pending_tasks.pop(chat_id, None)
+            asyncio.create_task(self._process_chat_turn(chat_id, is_group=ev.is_group, target_version=ver))
+
+        self._pending_tasks[chat_id] = asyncio.create_task(_debounce_timer())
+
+    async def _ingest_event(self, ev: InboundEvent) -> None:
+        async with self._ingest_lock(ev.chat_id):
+            if ev.is_group and self.channel:
+                c = self.mem.ensure_chat(ev.chat_id, is_group=True)
+                if not c.get("members") or ev.kind == "group_join":
+                    members = await self.channel.get_room_members(ev.chat_id)
+                    if members:
+                        self.mem.update_chat_members(ev.chat_id, members)
+
+            text_val = (ev.text or "").strip()
+            vision_url: str | None = None
+
+            if ev.kind == "voice" and ev.raw_media_b64 and self.voice_provider:
+                trans = await self.voice_provider.asr(ev.raw_media_b64)
+                text_val = f"[语音] {trans}" if trans else "[发来一条没听清的语音]"
+            elif ev.kind == "image" and ev.raw_media_b64:
+                vision_url = _shrink_data_url(ev.raw_media_b64, max_side=768, quality=80)
+                self.mem.cache_image(ev.chat_id, vision_url)
+                desc = await self.llm.vision_inspect(
+                    vision_url,
+                    self.prompts.render("vision.describe_inbound"),
+                )
+                desc = clean_speech(re.sub(r"\s+", " ", desc))[:220]
+                text_val = f"[图片：{desc}]" if desc else "[发来一张图片]"
+                logger.info("[%s] Vision read inbound image: %s", ev.chat_id[:12], desc[:110])
+
+            if not text_val:
+                return
+
+            is_at = ev.is_at_bot or any(a.lower() in text_val.lower() for a in self.bot_aliases)
+            await self.mem.append_message(
+                chat_id=ev.chat_id,
+                is_group=ev.is_group,
+                role="user",
+                sender_id=ev.sender_id,
+                sender_name=ev.sender_name,
+                text=text_val,
+                kind=ev.kind,
+            )
+
+            buf = self._unreplied.setdefault(ev.chat_id, [])
+            if not buf:
+                self._batch_first_ts[ev.chat_id] = time.time()
+            buf.append(
+                {
+                    "sender_id": ev.sender_id,
+                    "sender_name": ev.sender_name,
+                    "text": text_val,
+                    "kind": ev.kind,
+                    "is_at": is_at or (ev.kind == "group_join"),
+                    "vision_url": vision_url,
+                }
+            )
+            if len(buf) > 15:
+                self._unreplied[ev.chat_id] = buf[-15:]
+
+    async def _process_chat_turn(self, chat_id: str, *, is_group: bool, target_version: int) -> None:
+        if self._chat_versions.get(chat_id, 0) != target_version:
+            return
+        async with self._chat_lock(chat_id):
+            async with self._ingest_lock(chat_id):
+                if self._chat_versions.get(chat_id, 0) != target_version:
+                    return
+                snapshot = list(self._unreplied.get(chat_id) or [])
+            if not snapshot:
+                return
+
+            latest = snapshot[-1]
+            speaker_id = str(latest.get("sender_id") or "")
+            speaker_name = str(latest.get("sender_name") or "朋友")
+            any_at = any(bool(x.get("is_at")) for x in snapshot)
+            any_voice = any(x.get("kind") == "voice" for x in snapshot)
+            any_join = any(x.get("kind") == "group_join" for x in snapshot)
+            batch_texts = [str(x.get("text") or "") for x in snapshot]
+
+            # Active inbound image: attach fresh images from this turn; only re-attach a recent cached image (<5m)
+            # when the user explicitly references the photo itself, and clearly label it as a previous photo!
+            active_img: str | None = None
+            is_fresh_img = False
+            for item in snapshot:
+                if item.get("vision_url"):
+                    active_img = item["vision_url"]
+                    is_fresh_img = True
+            if not active_img and _IMAGE_REF_CUE_RE.search(" ".join(batch_texts)):
+                cached, age = self.mem.get_active_image(chat_id, max_age_sec=300.0)
+                if cached:
+                    active_img = cached
+
+            env = {
+                "scope": "chat",
+                "engine": self,
+                "channel": self.channel,
+                "memory": self.mem,
+                "llm": self.llm,
+                "voice_provider": self.voice_provider,
+                "chat_id": chat_id,
+                "is_group": is_group,
+                "speaker_id": speaker_id,
+                "speaker_name": speaker_name,
+            }
+            live_ctx = await self.gather_contexts(env)
+            mem_ctx = self.mem.build_memory_context(
+                chat_id=chat_id, is_group=is_group, speaker_id=speaker_id, speaker_name=speaker_name
+            )
+            bg_txt = self.build_static_prefix()
+
+            # Group vs DM situational framing (loaded from prompts.yaml)
+            if is_group:
+                c_meta = self.mem.ensure_chat(chat_id, is_group=True)
+                m_names = [v for k, v in (c_meta.get("members") or {}).items() if k != (self.channel.self_id if self.channel else "")]
+                size_note = (
+                    self.prompts.render("chat.group_size_named", count=len(m_names) + 1, members="、".join(m_names[:10]))
+                    if m_names
+                    else self.prompts.render("chat.group_size_default")
+                )
+                if any_join:
+                    scene_note = self.prompts.render("chat.scene_group_join", size_note=size_note)
+                elif any_at:
+                    scene_note = self.prompts.render("chat.scene_group_at", size_note=size_note)
+                else:
+                    scene_note = self.prompts.render("chat.scene_group_ambient", size_note=size_note)
+            else:
+                has_wiki = bool(self.mem._find_person_wiki(speaker_name, speaker_id or chat_id))
+                msg_cnt = len(self.mem.get_short_messages(chat_id, limit=24))
+                scene_key = "chat.scene_dm_stranger" if (not has_wiki or msg_cnt <= 8) else "chat.scene_dm_familiar"
+                scene_note = self.prompts.render(scene_key, speaker_name=speaker_name)
+
+            if any_voice:
+                voice_hint = self.prompts.render("chat.voice_reply_hint")
+            elif not is_group:
+                voice_hint = self.prompts.render("chat.voice_dm_hint")
+            else:
+                voice_hint = ""
+
+            # Only attach raw pixels directly to ChatAgent when chat model itself supports vision;
+            # otherwise ChatAgent reads the rich `[图片：...]` description already produced by vision_model.
+            attach_pixels = bool(active_img and self.llm.model_name == self.llm.vision_model_name)
+            if attach_pixels and is_fresh_img:
+                img_hint = self.prompts.render("chat.img_fresh_hint")
+            elif attach_pixels:
+                img_hint = self.prompts.render("chat.img_cached_hint")
+            else:
+                img_hint = ""
+
+            instructions = self.prompts.render(
+                "chat.instructions",
+                bg_txt=bg_txt,
+                live_ctx=live_ctx,
+                mem_ctx=mem_ctx,
+                scene_note=scene_note,
+                voice_hint=voice_hint,
+                img_hint=img_hint,
+            )
+
+            # Build continuous recent conversation timeline (44 turns keeps morning-to-afternoon continuity)
+            short_msgs = self.mem.get_short_messages(chat_id, limit=44)
+            new_start = max(0, len(short_msgs) - len(snapshot))
+            lines: list[str] = []
+            prev_ts = 0.0
+            for idx, m in enumerate(short_msgs):
+                mts = float(m.get("ts") or 0.0)
+                if prev_ts and mts - prev_ts >= 180:
+                    lines.append(f"  ── 隔了约 {max(3, int((mts - prev_ts) // 60))} 分钟 ──")
+                prev_ts = mts
+                who = self.self_display_name if m.get("role") == "assistant" else str(m.get("sender_name") or "对方")
+                mark = "【刚发】" if idx >= new_start else ""
+                lines.append(f"{mark}[{who}]: {m.get('text', '')}")
+
+            user_text = self.prompts.render("chat.user_prompt", history_lines="\n".join(lines))
+            run_input: Any = (
+                [{"role": "user", "content": [{"type": "input_text", "text": user_text}, {"type": "input_image", "image_url": active_img}]}]
+                if attach_pixels
+                else user_text
+            )
+
+            collected_attachments: list[Attachment] = []
+            flags: dict[str, Any] = {}
+            tools = self._build_kernel_tools(scope="chat", env=env, collected_attachments=collected_attachments, flags=flags)
+
+            chat_settings = ModelSettings(
+                temperature=0.80,
+                top_p=0.90,
+                max_tokens=1500,
+                extra_body=self.llm.extra_body("medium"),
+            )
+            agent = Agent(
+                name="ChatAgent",
+                instructions=instructions,
+                model=self.llm.chat_model(),
+                model_settings=chat_settings,
+                tools=tools,
+                tool_use_behavior=StopAtTools(stop_at_tool_names=["send_voice"]),
+                mcp_servers=self._mcp_servers,
+            )
+
+            raw_out = ""
+            try:
+                res = await Runner.run(agent, run_input, max_turns=6)
+                raw_out = str(res.final_output or "").strip()
+            except Exception as e:
+                logger.warning("[%s] Primary ChatAgent failed (%r), retrying/fallback...", chat_id[:12], e)
+                try:
+                    fb_agent = Agent(
+                        name="ChatAgentFallback",
+                        instructions=instructions,
+                        model=self.llm.chat_model(use_fallback=True),
+                        model_settings=chat_settings,
+                        tools=tools,
+                        tool_use_behavior=StopAtTools(stop_at_tool_names=["send_voice"]),
+                        mcp_servers=self._mcp_servers,
+                    )
+                    res = await Runner.run(fb_agent, run_input, max_turns=6)
+                    raw_out = str(res.final_output or "").strip()
+                except Exception as e2:
+                    logger.error("[%s] ChatAgent retry/fallback also failed: %r", chat_id[:12], e2)
+                    # Schedule one clean delayed recovery retry if no newer message supersedes this turn
+                    retries = self._retry_counts.get(chat_id, 0)
+                    if retries < 2:
+                        self._retry_counts[chat_id] = retries + 1
+                        async def _recover(cid: str = chat_id, ig: bool = is_group, tv: int = target_version) -> None:
+                            await asyncio.sleep(15.0)
+                            if self._chat_versions.get(cid, 0) == tv and cid in self._unreplied:
+                                logger.info("[%s] Retrying previously timed-out turn (attempt %d)...", cid[:12], retries + 1)
+                                asyncio.create_task(self._process_chat_turn(cid, is_group=ig, target_version=tv))
+                        asyncio.create_task(_recover())
+                    return
+            self._retry_counts.pop(chat_id, None)
+
+            # If a newer message arrived while thinking (and we didn't just render an expensive photo/voice),
+            # re-think cleanly with the newest message so we NEVER send a stale/half-cut reply!
+            starvation_cap = 15.0 if is_group else 75.0
+            batch_age = time.time() - float(self._batch_first_ts.get(chat_id) or time.time())
+            if (
+                self._chat_versions.get(chat_id, 0) != target_version
+                and batch_age < starvation_cap
+                and not collected_attachments
+                and not flags.get("voice_sent_directly")
+            ):
+                logger.info("[%s] Newer message arrived while thinking (age=%.1fs), re-thinking cleanly!", chat_id[:12], batch_age)
+                return
+
+            # Consume ONLY the processed snapshot messages (never swallow newer arrivals!)
+            has_more = self._consume_snapshot(chat_id, len(snapshot))
+
+            bubbles = split_bubbles(raw_out)
+            if self.channel:
+                for idx, b in enumerate(bubbles):
+                    if idx > 0 and self._chat_versions.get(chat_id, 0) != target_version:
+                        logger.info("[%s] Interrupted mid-bubbles, pausing remaining bubbles.", chat_id[:12])
+                        break
+                    if idx > 0:
+                        await asyncio.sleep(random.uniform(0.9, 2.0))
+                    ok = await self.channel.send_text(chat_id, b)
+                    if ok:
+                        await self.mem.append_message(
+                            chat_id=chat_id,
+                            is_group=is_group,
+                            role="assistant",
+                            sender_id="__self__",
+                            sender_name=self.self_display_name,
+                            text=b,
+                            kind="text",
+                        )
+
+                # Deliver any image/voice attachments produced by external Actions/MCP tools
+                for att in collected_attachments:
+                    await asyncio.sleep(random.uniform(0.5, 1.1))
+                    if att.kind == "image" and att.data_b64:
+                        if await self.channel.send_image(chat_id, att.data_b64):
+                            await self.mem.append_message(
+                                chat_id=chat_id,
+                                is_group=is_group,
+                                role="assistant",
+                                sender_id="__self__",
+                                sender_name=self.self_display_name,
+                                text=f"[发了照片:{att.caption or '日常照片'}]",
+                                kind="image",
+                            )
+                    elif att.kind == "voice" and att.audio_bytes:
+                        if await self.channel.send_voice(chat_id, att.audio_bytes, transcript=att.caption):
+                            await self.mem.append_message(
+                                chat_id=chat_id,
+                                is_group=is_group,
+                                role="assistant",
+                                sender_id="__self__",
+                                sender_name=self.self_display_name,
+                                text=f"[语音] {att.caption}",
+                                kind="voice",
+                            )
+
+            # Optional delayed "回马枪" afterthought (auto-cancelled if newer message arrives first!)
+            aft = flags.get("afterthought")
+            if isinstance(aft, tuple) and len(aft) == 2 and self.channel:
+                aft_txt, aft_delay = aft
+                asyncio.create_task(
+                    self._send_afterthought_later(
+                        chat_id=chat_id,
+                        is_group=is_group,
+                        target_version=target_version,
+                        delay_sec=float(aft_delay),
+                        content=str(aft_txt),
+                    )
+                )
+
+            # Trigger lightweight wiki delta ingest every 6 turns in active chat OR after 3 min quiet!
+            c_name = speaker_name if not is_group else str(self.mem.ensure_chat(chat_id, True).get("name") or chat_id[:12])
+            self._turns_since_delta[chat_id] = self._turns_since_delta.get(chat_id, 0) + 1
+            if self._turns_since_delta[chat_id] >= 6:
+                self._turns_since_delta[chat_id] = 0
+                asyncio.create_task(self.compiler.ingest_chat_delta(chat_id, chat_name=c_name, is_group=is_group))
+            else:
+                self._schedule_delta_ingest(chat_id, chat_name=c_name, is_group=is_group)
+
+            # If newer unread messages remained after snapshot slicing and no newer pending task exists, process them!
+            if has_more:
+                cur_v = self._chat_versions.get(chat_id, 0)
+                asyncio.create_task(self._process_chat_turn(chat_id, is_group=is_group, target_version=cur_v))
+
+    async def _send_afterthought_later(
+        self,
+        *,
+        chat_id: str,
+        is_group: bool,
+        target_version: int,
+        delay_sec: float,
+        content: str,
+    ) -> None:
+        try:
+            await asyncio.sleep(max(12.0, min(40.0, delay_sec)))
+        except asyncio.CancelledError:
+            return
+        if self._chat_versions.get(chat_id, 0) != target_version or not self.channel:
+            return
+        txt = clean_speech(content)
+        if not txt:
+            return
+        if await self.channel.send_text(chat_id, txt):
+            await self.mem.append_message(
+                chat_id=chat_id,
+                is_group=is_group,
+                role="assistant",
+                sender_id="__self__",
+                sender_name=self.self_display_name,
+                text=txt,
+                kind="text",
+            )
+            logger.info("[%s] Sent delayed afterthought: %s", chat_id[:12], txt[:60])
+
+    def _schedule_delta_ingest(self, chat_id: str, *, chat_name: str, is_group: bool) -> None:
+        old = self._delta_tasks.get(chat_id)
+        if old and not old.done():
+            old.cancel()
+
+        async def _later() -> None:
+            try:
+                await asyncio.sleep(180.0)  # 3 min of quiet
+            except asyncio.CancelledError:
+                return
+            self._turns_since_delta[chat_id] = 0
+            await self.compiler.ingest_chat_delta(chat_id, chat_name=chat_name, is_group=is_group)
+
+        self._delta_tasks[chat_id] = asyncio.create_task(_later())
+
+    # ── Idle / Self-Driven Wake Turn (called by LifeScheduler) ──
+
+    async def bootstrap_now_if_blank(self) -> None:
+        """If now.md still holds the blank starter placeholder, quietly infer a grounded initial activity without messaging anyone."""
+        if "刚拿起手机看一眼，挺放松的" not in self.mem.read_now():
+            return
+        env = {"engine": self, "channel": self.channel, "memory": self.mem, "llm": self.llm}
+        live_ctx = await self.gather_contexts(env)
+        bg_txt = self.build_static_prefix()
+        flags: dict[str, Any] = {}
+        tools = [t for t in self._build_kernel_tools(scope="idle", env=env, collected_attachments=[], flags=flags) if t.name == "update_now"]
+        agent = Agent(
+            name="NowBootstrap",
+            instructions=self.prompts.render("bootstrap_now.instructions", bg_txt=bg_txt, live_ctx=live_ctx),
+            model=self.llm.chat_model(),
+            model_settings=ModelSettings(temperature=0.70, top_p=0.84, max_tokens=600),
+            tools=tools,
+        )
+        try:
+            await Runner.run(agent, self.prompts.render("bootstrap_now.user_prompt"), max_turns=3)
+            logger.info("[NowBootstrap] Initialized live now.md cleanly.")
+        except Exception as e:
+            logger.debug("[NowBootstrap] skipped: %r", e)
+
+    async def run_idle_wake(self) -> str:
+        """Runs one self-driven wake cycle via openai-agents: update now.md + self-schedule next check + optional idle actions."""
+        env = {
+            "scope": "idle",
+            "engine": self,
+            "channel": self.channel,
+            "memory": self.mem,
+            "llm": self.llm,
+            "voice_provider": self.voice_provider,
+            "chat_id": "",
+            "is_group": False,
+            "speaker_id": "",
+            "speaker_name": "",
+        }
+        live_ctx = await self.gather_contexts(env)
+        mem_ctx = self.mem.build_memory_context()
+        social_facts = self.mem.build_social_facts()
+        bg_txt = self.build_static_prefix()
+
+        instructions = self.prompts.render(
+            "idle_wake.instructions",
+            bg_txt=bg_txt,
+            live_ctx=live_ctx,
+            mem_ctx=mem_ctx,
+            social_facts=social_facts,
+        )
+
+        collected_attachments: list[Attachment] = []
+        flags: dict[str, Any] = {}
+        tools = self._build_kernel_tools(scope="idle", env=env, collected_attachments=collected_attachments, flags=flags)
+
+        agent = Agent(
+            name="IdleAgent",
+            instructions=instructions,
+            model=self.llm.chat_model(),
+            model_settings=ModelSettings(temperature=0.72, top_p=0.84, max_tokens=1500),
+            tools=tools,
+            mcp_servers=self._mcp_servers,
+        )
+
+        try:
+            res = await Runner.run(agent, self.prompts.render("idle_wake.user_prompt"), max_turns=6)
+            summary = str(res.final_output or "").strip()
+        except Exception as e:
+            logger.warning("[IdleWake] failed: %r", e)
+            # Push next check back 30 min on transient error
+            await self.mem.postpone_wake_after_chat(min_minutes=30)
+            return ""
+
+        # If model forgot to call update_now, still advance wake clock gracefully (35-55 min)
+        if not flags.get("updated_now"):
+            await self.mem.postpone_wake_after_chat(min_minutes=random.randint(35, 55))
+
+        logger.info("[IdleWake] done: %s", summary[:120])
+        return summary
