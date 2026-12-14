@@ -474,8 +474,10 @@ class MemorySystem:
         next_plan: str = "",
         next_check_minutes: int = 40,
         going_to_sleep: bool = False,
+        in_scene: bool | None = None,
+        scene_name: str = "",
     ) -> str:
-        """Updates now.md and computes the next wake timestamp with thin safety clamps."""
+        """Updates now.md, structured in_scene state, and next wake timestamp with thin safety clamps."""
         dt = now_dt()
         old = self.read_now()
         old_done = ""
@@ -509,9 +511,27 @@ class MemorySystem:
                 wake_label = next_dt.strftime("%H:%M")
             next_wake_ts = next_dt.timestamp()
 
+        # Structured in_scene state (authoritative flag for scene-mode world events)
+        prev_sc = self._meta.get("scene_state") if isinstance(self._meta.get("scene_state"), dict) else {}
+        if going_to_sleep:
+            sc_active, sc_label = False, ""
+        elif in_scene is not None:
+            sc_active = bool(in_scene)
+            sc_label = (scene_name or (current.strip()[:24] if sc_active else "")).strip()[:40]
+        else:
+            sc_active = bool(prev_sc.get("in_scene", False))
+            sc_label = str(prev_sc.get("scene_name") or "")
+        self._meta["scene_state"] = {
+            "in_scene": sc_active,
+            "scene_name": sc_label if sc_active else "",
+            "updated_ts": time.time(),
+        }
+
+        scene_line = f"当前现场：进行中（{sc_label}）\n" if sc_active and sc_label else ""
         content = (
             f"更新时间：{dt.strftime('%Y-%m-%d %H:%M')}\n"
             f"此刻：{current.strip()[:120]}\n"
+            f"{scene_line}"
             f"今天已做完：{done_str}\n"
             f"待会儿打算：{(next_plan or '随性看看').strip()[:120]}\n"
             f"下次看手机：{wake_label}\n"
@@ -521,6 +541,19 @@ class MemorySystem:
         await self.save_meta()
         await self.append_raw_note("life", f"此刻：{current.strip()[:100]}" + (f"｜已完成：{done_append.strip()[:60]}" if done_append.strip() else ""))
         return content
+
+    def is_in_active_scene(self, max_age_sec: float = 10800.0) -> tuple[bool, str]:
+        """Returns (is_in_scene, scene_name) from structured update_now state (auto-expires after 3h)."""
+        sc = self._meta.get("scene_state")
+        if not isinstance(sc, dict) or not sc.get("in_scene"):
+            return False, ""
+        upd = float(sc.get("updated_ts") or 0.0)
+        if upd <= 0 or (time.time() - upd) > max_age_sec:
+            return False, ""
+        now_md = self.read_now()
+        if any(k in now_md for k in ("睡觉", "入睡", "已睡", "睡着", "关了灯")):
+            return False, ""
+        return True, str(sc.get("scene_name") or "")
 
     def get_next_wake_ts(self) -> float:
         return float(self._meta.get("next_wake_ts") or 0.0)
@@ -557,6 +590,45 @@ class MemorySystem:
 
     def is_date_compiled(self, date_str: str) -> bool:
         return bool((self._meta.get("daily_stats") or {}).get(date_str, {}).get("compiled"))
+
+    def format_day_digest(self, date_str: str, max_chars: int = 16000) -> str:
+        """Builds a compact full-day chronological transcript from raw/YYYY/MM/DD.jsonl."""
+        try:
+            dt = datetime.strptime(date_str, "%Y-%m-%d")
+        except ValueError:
+            return ""
+        raw_p = self.root / "raw" / dt.strftime("%Y") / dt.strftime("%m") / f"{dt.strftime('%d')}.jsonl"
+        if not raw_p.exists():
+            return ""
+        lines: list[str] = []
+        for raw_ln in raw_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            raw_ln = raw_ln.strip()
+            if not raw_ln:
+                continue
+            try:
+                rec = json.loads(raw_ln)
+            except Exception:
+                continue
+            et = str(rec.get("event_type") or "chat")
+            if et == "moments_read":
+                continue
+            t = str(rec.get("time") or "")[:5]
+            txt = re.sub(r"\s+", " ", str(rec.get("text") or "")).strip()
+            if not txt:
+                continue
+            if et == "chat":
+                cname = str(rec.get("chat_name") or rec.get("chat_id") or "")[:12]
+                sname = str(rec.get("sender_name") or "对方")
+                tag = f"群:{cname}" if rec.get("is_group") else cname
+                lines.append(f"[{t}][{tag}] {sname}: {txt[:130]}")
+            else:
+                lines.append(f"[{t}][{et}] {txt[:140]}")
+        joined = "\n".join(lines)
+        if len(joined) <= max_chars:
+            return joined
+        # Preserve head + tail proportionally so both morning and evening stay intact
+        half = max_chars // 2 - 40
+        return joined[:half] + "\n...（中间常规闲聊略）...\n" + joined[-half:]
 
     async def mark_date_compiled(self, date_str: str) -> None:
         self._meta.setdefault("daily_stats", {}).setdefault(date_str, {})["compiled"] = True

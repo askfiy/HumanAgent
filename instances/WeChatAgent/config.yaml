@@ -19,7 +19,7 @@ llm:
   base_url: https://qianfan.baidubce.com/v2/tokenplan/personal
   model: glm-5.4
   vision_model: deepseek-v4.1-flash-1017
-  compiler_model: glm-5.4
+  compiler_model: deepseek-v4.1-flash-1017
   fallback_model: deepseek-v4.1-flash-1017
   secrets_file: data/llm_secrets.json
   timeout_sec: 45
@@ -42,6 +42,7 @@ contexts:
   - clock_cn
   - weather_hangzhou
   - wechat_moments
+  - real_world_signals
   - world_events
 
 actions:

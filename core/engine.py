@@ -227,22 +227,25 @@ class HumanAgentEngine:
             )
         )
 
-        # 2. Built-in update_now (LLM maintains her own 4-line live awareness & self-scheduled wake clock)
+        # 2. Built-in update_now (LLM maintains her own live awareness, structured in_scene flag & wake clock)
         async def _update_now(ctx: Any, args_json: str) -> str:
             args = json.loads(args_json or "{}")
             flags["updated_now"] = True
+            in_sc = args.get("in_scene")
             return await self.mem.update_now(
                 current=str(args.get("current") or "发会儿呆"),
                 done_append=str(args.get("done_append") or ""),
                 next_plan=str(args.get("next_plan") or ""),
                 next_check_minutes=int(args.get("next_check_minutes") or 40),
                 going_to_sleep=bool(args.get("going_to_sleep", False)),
+                in_scene=(bool(in_sc) if in_sc is not None else None),
+                scene_name=str(args.get("scene_name") or ""),
             )
 
         tools.append(
             FunctionTool(
                 name="update_now",
-                description="更新你此刻在做什么、刚做完什么、待会儿打算干嘛，以及大概多少分钟后再看手机",
+                description="更新你此刻在做什么、是否正处于外出/现场互动活动中、刚做完什么、待会儿打算干嘛，以及大概多少分钟后再看手机",
                 params_json_schema={
                     "type": "object",
                     "properties": {
@@ -251,6 +254,14 @@ class HumanAgentEngine:
                         "next_plan": {"type": "string", "description": "待会儿想做什么"},
                         "next_check_minutes": {"type": "integer", "description": "大概多少分钟后再看手机（15~120）"},
                         "going_to_sleep": {"type": "boolean", "description": "如果准备睡觉设 true"},
+                        "in_scene": {
+                            "type": "boolean",
+                            "description": "仅当你此刻真的身处进行中的外出/现场互动（如正在餐厅聚餐、看脱口秀/电影、逛街、爬山、清吧等）设 true；回家/在工位/睡觉或只是嘴上聊过去未来的计划时务必设 false",
+                        },
+                        "scene_name": {
+                            "type": "string",
+                            "description": "当 in_scene=true 时填写极简现场名（如：海底捞吃火锅 / 脱口秀第一排 / 北高峰爬山）",
+                        },
                     },
                     "required": ["current"],
                 },

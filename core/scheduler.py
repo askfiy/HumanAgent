@@ -22,6 +22,7 @@ class LifeScheduler:
         self.engine = engine
         self.lint_interval_days = lint_interval_days
         self._stop = asyncio.Event()
+        self._compile_retry_after: dict[str, float] = {}
 
     def stop(self) -> None:
         self._stop.set()
@@ -42,12 +43,17 @@ class LifeScheduler:
         dt = now_dt()
         now_ts = time.time()
 
-        # 1. Daily Wiki & Timeline Compile once per night (after 23:35 for today, or yesterday if missed)
+        # 1. Daily Wiki & Timeline Compile once per night (after 23:35 for today, or yesterday if missed; 15m backoff on error)
         yest_str = (dt - timedelta(days=1)).strftime("%Y-%m-%d")
-        if not self.engine.mem.is_date_compiled(yest_str):
-            await self.engine.compiler.daily_compile(yest_str)
-        if dt.hour == 23 and dt.minute >= 35 and not self.engine.mem.is_date_compiled(today_str()):
-            await self.engine.compiler.daily_compile(today_str())
+        if not self.engine.mem.is_date_compiled(yest_str) and now_ts >= self._compile_retry_after.get(yest_str, 0.0):
+            ok = await self.engine.compiler.daily_compile(yest_str)
+            if not ok:
+                self._compile_retry_after[yest_str] = now_ts + 900.0
+        td_str = today_str()
+        if dt.hour == 23 and dt.minute >= 35 and not self.engine.mem.is_date_compiled(td_str) and now_ts >= self._compile_retry_after.get(td_str, 0.0):
+            ok = await self.engine.compiler.daily_compile(td_str)
+            if not ok:
+                self._compile_retry_after[td_str] = now_ts + 900.0
 
         # 2. Periodic Wiki Lint (every N days at night)
         if dt.hour == 23 and dt.minute >= 45:

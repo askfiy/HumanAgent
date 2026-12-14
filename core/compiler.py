@@ -81,14 +81,30 @@ class WikiCompiler:
             ),
         ]
 
-    def _make_agent(self) -> Agent:
+    def _make_agent(self, *, use_fallback: bool = False) -> Agent:
+        model = self.llm.chat_model(use_fallback=True) if use_fallback else self.llm.compiler_model()
         return Agent(
-            name="WikiCompiler",
+            name="WikiCompilerFallback" if use_fallback else "WikiCompiler",
             instructions=self.prompts.render("compiler.wiki_schema_rules"),
-            model=self.llm.compiler_model(),
-            model_settings=ModelSettings(temperature=0.25, max_tokens=4096),
+            model=model,
+            model_settings=ModelSettings(temperature=0.25, max_tokens=8192),
             tools=self._build_file_tools(),
         )
+
+    async def _run_with_fallback(self, prompt: str, *, max_turns: int, tag: str) -> str | None:
+        try:
+            res = await Runner.run(self._make_agent(use_fallback=False), prompt, max_turns=max_turns)
+            return str(res.final_output or "").strip()
+        except Exception as e:
+            logger.warning("[%s] primary compiler failed (%r), retrying with fallback model...", tag, e)
+            if not self.llm.fallback_model_name or self.llm.fallback_model_name == self.llm.compiler_model_name:
+                return None
+            try:
+                res = await Runner.run(self._make_agent(use_fallback=True), prompt, max_turns=max_turns)
+                return str(res.final_output or "").strip()
+            except Exception as e2:
+                logger.warning("[%s] fallback compiler also failed: %r", tag, e2)
+                return None
 
     async def ingest_chat_delta(self, chat_id: str, *, chat_name: str, is_group: bool) -> None:
         """Lightweight post-conversation update: refreshes today_summary.md and guards person wikis."""
@@ -109,27 +125,26 @@ class WikiCompiler:
                 td=today_str(),
                 transcript=transcript,
             )
-            try:
-                res = await Runner.run(self._make_agent(), prompt, max_turns=8)
-                logger.info("[WikiDelta] %s -> %s", scope_lbl, str(res.final_output or "").strip()[:100])
-            except Exception as e:
-                logger.warning("[WikiDelta] failed: %r", e)
+            out = await self._run_with_fallback(prompt, max_turns=8, tag="WikiDelta")
+            if out is not None:
+                logger.info("[WikiDelta] %s -> %s", scope_lbl, out[:100])
 
-    async def daily_compile(self, date_str: str | None = None) -> None:
+    async def daily_compile(self, date_str: str | None = None) -> bool:
         """Compiles one full day's raw/YYYY/MM/DD.jsonl into timeline/ + rolling INDEX.md + wiki/."""
         ds = date_str or today_str()
         try:
             dt = datetime.strptime(ds, "%Y-%m-%d")
         except ValueError:
-            return
+            return False
         y, m, d = dt.strftime("%Y"), dt.strftime("%m"), dt.strftime("%d")
         raw_rel = f"raw/{y}/{m}/{d}.jsonl"
         if not (self.mem.root / raw_rel).exists():
             logger.info("[DailyCompile] No raw log for %s, skipping.", ds)
             await self.mem.mark_date_compiled(ds)
-            return
+            return True
 
         async with self._lock:
+            day_digest = self.mem.format_day_digest(ds, max_chars=10000)
             prompt = self.prompts.render(
                 "compiler.daily_compile",
                 ds=ds,
@@ -137,21 +152,20 @@ class WikiCompiler:
                 y=y,
                 m=m,
                 d=d,
+                day_digest=day_digest,
             )
-            try:
-                res = await Runner.run(self._make_agent(), prompt, max_turns=16)
+            out = await self._run_with_fallback(prompt, max_turns=16, tag=f"DailyCompile {ds}")
+            if out is not None:
                 await self.mem.mark_date_compiled(ds)
-                logger.info("[DailyCompile] %s done: %s", ds, str(res.final_output or "").strip()[:120])
-            except Exception as e:
-                logger.warning("[DailyCompile] %s failed: %r", ds, e)
+                logger.info("[DailyCompile] %s done: %s", ds, out[:120])
+                return True
+            return False
 
     async def lint_wiki(self) -> None:
         """Periodic LLM Wiki hygiene check: resolve contradictions, archive finished items, tidy links."""
         async with self._lock:
             prompt = self.prompts.render("compiler.lint_wiki", now_hm=now_dt().strftime("%Y-%m-%d %H:%M"))
-            try:
-                res = await Runner.run(self._make_agent(), prompt, max_turns=14)
+            out = await self._run_with_fallback(prompt, max_turns=14, tag="WikiLint")
+            if out is not None:
                 await self.mem.mark_lint_done()
-                logger.info("[WikiLint] done: %s", str(res.final_output or "").strip()[:120])
-            except Exception as e:
-                logger.warning("[WikiLint] failed: %r", e)
+                logger.info("[WikiLint] done: %s", out[:120])

@@ -131,11 +131,14 @@ compiler:
 
   daily_compile: |
     现在执行 {ds} 的每日记忆归档整理：
-    1. 用 `read_mem_file` 读取 `{raw_rel}` 和当前 `now.md`。
-    2. 写入 `timeline/{y}/{m}/{d}.md`（今日 ~150字摘要 + 关键事件与对话节点 + `[[人名]]` + `raw#HH:MM` 锚点）。
+    1. 下面已提供 `{ds}` 全天完整浓缩记录（从早到晚），同时可用 `read_mem_file` 读取当前 `now.md` 和已有 `wiki/people/*.md`、`timeline/{y}/{m}/INDEX.md`。
+    2. 写入 `timeline/{y}/{m}/{d}.md`（今日 ~180字完整摘要 + 覆盖全天从早到晚的关键事件与对话节点 + `[[人名]]` + `raw#HH:MM` 锚点）。
     3. 读并刷新 `timeline/{y}/{m}/INDEX.md`（~100字月摘要 + 每天一行）、`timeline/{y}/INDEX.md`（~100字年摘要 + 每月一行）和 `timeline/INDEX.md`。
     4. 站在全天视角温和沉淀 `wiki/people/*.md`、`wiki/groups/*.md`、`wiki/self.md`、`wiki/global.md`：更新人物档案前先读旧文件，**保留原有的 `关系脉络` 和 `长期底色与稳定认知`（绝不因当天琐事覆盖旧底色）**，仅在今天有真正新阶段时往 `关系脉络` 补 1 行并微调 `此刻温度`，同步维护 `wiki/index.md` 和 `wiki/log.md`。
     完成后用一句话汇报整理结果。
+
+    【{ds} 全天完整浓缩记录】
+    {day_digest}
 
   lint_wiki: |
     现在时间：{now_hm}。请对 `wiki/` 做一次轻量体检（Lint）：

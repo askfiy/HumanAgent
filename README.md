@@ -12,12 +12,13 @@
 - **透明白盒 Markdown 记忆系统（无黑盒向量库）**：
   - `raw/YYYY/MM/DD.jsonl`：不可变原始聊天与事件底稿，支持关键词/日期全文反查（`recall_memory`）；
   - `today_summary.md` + `recent_media.json`：日内滚动前情摘要与最近 20 条收发图片队列，消除日内失忆；
-  - `timeline/YYYY/MM/DD.md` + 逐级 `INDEX.md`：每晚自动归档的三层日期时间线；
+  - `timeline/YYYY/MM/DD.md` + 逐级 `INDEX.md`：每晚自动将全天压缩摘要归档为三层日期时间线（支持多模型自动降级重试与失败退避）；
   - `wiki/people/<人名>.md`：**三层人物印象卡**（`此刻温度` + `关系脉络` + `长期底色与稳定认知`），只沉淀真实印象与关系温度，不记老妈子流水账、也不因近因覆盖洗掉旧底色。
 - **自主生物钟与动态生活节拍**：`LifeScheduler` 根据 `now.md` 里的自主唤醒时间运行，睡眠时段零 Token 消耗；日常可自主推进作息、发朋友圈（支持 1~3 图）、刷朋友圈与主动私聊熟人。
-- **双轨场景感知世界导演（`WorldEventsContext`）**：
-  - `daily` 轨：上班/居家独处时低频生成真实生活微事件（测试提 bug、猫咪拆家、天气偶遇等）；
-  - `scene` 轨：外出约会、看演出、吃火锅、逛街等活跃现场自动切入高频微事件，结合当下聊天上下文让现场活起来。
+- **结构化场景感知 + 多日连续剧世界导演（`WorldEventsContext`）**：
+  - **结构化 `in_scene` 门控**：由 `update_now(in_scene=True/False, scene_name=...)` 显式维护当前是否身处外出/活动现场（入睡或 3 小时自动过期），彻底避免“嘴上聊到下周末火锅/昨晚脱口秀”就误触发 `scene` 轨；
+  - **轻量多日连续剧（Story Arcs）**：在 `world_events.json` 中维护最多 2 条并行 `active_arcs`，每次 roll 以概率自然推进旧支线（如买猫爬架 → 少寄螺丝找客服 → 补发拼完 → 猫只钻纸箱），跨 2~4 天自然完结；
+  - **轻量现实世界信号共振（`RealWorldSignalsContext`）**：0 Token 成本每 3 小时拉取 4~5 条经关键词过滤的科技/影视/生活轻松热议，注入导演与对话上下文，让虚构日常与真实世界同频共振。
 - **实时天气驱动每日穿搭（`DailyOutfitStore`）**：跨天自动根据所在城市实时温度、体感与降水，由 LLM 动态生成当天穿搭并锁定全天（聊天与拍照单一真源，7 天防撞衫）。
 - **热重载 YAML Prompt 体系**：所有内核与实例 Prompt 模板全部抽离到 `core/prompts.yaml` 与 `instances/WeChatAgent/prompts.yaml`，保存即生效，无需改 Python 代码。
 - **全拟人聊天细节**：多条连发智能防抖、新消息打断重思考、自然分气泡（1~3 条）、可选延时「回马枪」补句、群聊静默判定（`[SILENT]`）、生熟分明的真实边界感。
@@ -46,7 +47,7 @@ human-agent/
 │       ├── config.yaml             # 模型、城市经纬度、插件开关与 MCP 配置
 │       ├── prompts.yaml            # 实例级 Prompt 与节令/拍照模板（支持覆盖内核）
 │       ├── channels/               # wechat_v4.py (微信网关) / cli.py (离线试聊)
-│       ├── contexts/               # 时钟节令 / 实时天气 / 朋友圈感知+评论监听 / 世界导演
+│       ├── contexts/               # 时钟节令 / 实时天气 / 现实信号 / 朋友圈监听 / 世界导演(含Story Arcs)
 │       ├── actions/                # 拍照+AI穿搭 / 朋友圈发赞评 / 主动找人 / 语音 / 搜索
 │       ├── providers/              # 本地语音 (ASR/TTS) 与本地生图 HTTP Provider
 │       ├── assets/refs/            # entities.yaml 视觉设定与示例参考图

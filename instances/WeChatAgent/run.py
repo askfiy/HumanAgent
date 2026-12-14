@@ -31,6 +31,7 @@ from channels.cli import CLIChannel
 from channels.wechat_v4 import WeChatV4Channel
 from contexts.clock_cn import ClockCnContext
 from contexts.moments_ctx import MomentNotificationWatcher, WeChatMomentsContext
+from contexts.real_world_signals import RealWorldSignalsContext
 from contexts.weather_hz import HangzhouWeatherContext
 from contexts.world_events import WorldEventsContext
 from providers import LocalHttpVoiceProvider, ZImageTurboProvider
@@ -103,6 +104,7 @@ def build_runtime(
         timezone=str(loc_cfg.get("timezone") or "Asia/Shanghai"),
     )
     moments_ctx: WeChatMomentsContext | None = None
+    signals_ctx: RealWorldSignalsContext | None = None
     if "clock_cn" in enabled_ctx:
         engine.register_context(clock_ctx)
     if "weather_hangzhou" in enabled_ctx:
@@ -110,6 +112,9 @@ def build_runtime(
     if "wechat_moments" in enabled_ctx and not cli_mode:
         moments_ctx = WeChatMomentsContext(channel)
         engine.register_context(moments_ctx)
+    if "real_world_signals" in enabled_ctx:
+        signals_ctx = RealWorldSignalsContext(prompts=prompts)
+        engine.register_context(signals_ctx)
     if "world_events" in enabled_ctx:
         engine.register_context(
             WorldEventsContext(
@@ -117,6 +122,7 @@ def build_runtime(
                 prompts=prompts,
                 clock_ctx=clock_ctx,
                 weather_ctx=weather_ctx,
+                signals_ctx=signals_ctx,
             )
         )
 
