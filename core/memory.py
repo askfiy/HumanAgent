@@ -750,8 +750,10 @@ class MemorySystem:
                 we_data = json.loads(we_p.read_text(encoding="utf-8", errors="replace"))
                 ev_lines: list[str] = []
                 for ev in (we_data.get("events") or []):
-                    if isinstance(ev, dict) and ev.get("text"):
-                        ev_lines.append(f"- [{ev.get('time', '')}] ({ev.get('kind', 'daily')}) {ev.get('text', '')}")
+                    if isinstance(ev, dict):
+                        ev_txt = str(ev.get("summary") or ev.get("text") or "").strip()
+                        if ev_txt:
+                            ev_lines.append(f"- [{ev.get('time', '')}] ({ev.get('category') or ev.get('track') or ev.get('kind') or 'daily'}) {ev_txt}")
                 if ev_lines:
                     sections.append(f"### 2. 当天发生的现实小插曲（world_events/{y}/{m}/{d}.json）\n" + "\n".join(ev_lines))
             except Exception:
