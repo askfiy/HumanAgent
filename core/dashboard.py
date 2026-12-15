@@ -27,73 +27,93 @@ _HTML_PAGE = r"""<!doctype html>
 <title>Human-Agent · 实时内心看板</title>
 <style>
   :root {
-    --bg: #f6f4f0; --card: #ffffff; --ink: #22201d; --muted: #767067;
-    --line: #e7e2d9; --accent: #c96a4b; --accent-soft: #faeae3; --teal: #2f7d6e;
+    --bg: #f5f3ef; --card: #ffffff; --ink: #22201d; --muted: #787268;
+    --line: #e6e0d6; --accent: #c96a4b; --accent-soft: #faeae3; --teal: #2f7d6e;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--ink); line-height: 1.55; }
-  header { position: sticky; top: 0; z-index: 10; background: rgba(246,244,240,.92); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); padding: 14px 24px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 17px; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--teal); box-shadow: 0 0 0 4px rgba(47,125,110,.16); }
-  .meta-bar { font-size: 13px; color: var(--muted); display: flex; gap: 14px; flex-wrap: wrap; }
-  main { max-width: 1280px; margin: 20px auto; padding: 0 20px 40px; display: grid; grid-template-columns: 1.15fr 1fr; gap: 18px; }
-  @media (max-width: 920px) { main { grid-template-columns: 1fr; } }
-  .col { display: flex; flex-direction: column; gap: 18px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; box-shadow: 0 2px 10px rgba(34,32,29,.03); }
-  .card h2 { margin: 0 0 12px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; color: var(--ink); }
-  .badge { font-size: 12px; font-weight: 500; padding: 2px 9px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
-  .thought-item { border-left: 3px solid var(--accent); background: #fcfaf7; border-radius: 0 10px 10px 0; padding: 11px 14px; margin-bottom: 10px; }
-  .thought-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 6px; gap: 8px; }
-  .thought-os { font-size: 14.5px; color: var(--ink); font-weight: 500; margin: 4px 0 8px; }
-  .thought-ctx { font-size: 12.5px; color: var(--muted); border-top: 1px dashed var(--line); padding-top: 6px; }
-  .warmth-bar { height: 7px; background: #eee8df; border-radius: 999px; overflow: hidden; margin: 6px 0 2px; }
-  .warmth-fill { height: 100%; background: linear-gradient(90deg, #e29578, #c96a4b); border-radius: 999px; transition: width .4s ease; }
-  .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
-  .tab { border: 1px solid var(--line); background: #faf8f4; color: var(--muted); border-radius: 999px; padding: 4px 12px; font-size: 13px; cursor: pointer; }
+  html, body { height: 100%; margin: 0; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--ink); line-height: 1.5; }
+  body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+  header { flex: 0 0 auto; background: rgba(255,255,255,.9); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); padding: 8px 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; white-space: nowrap; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--teal); box-shadow: 0 0 0 3px rgba(47,125,110,.18); }
+  .filter-bar { display: flex; align-items: center; gap: 6px; overflow-x: auto; max-width: 46vw; padding: 2px 0; }
+  .meta-bar { font-size: 12px; color: var(--muted); display: flex; gap: 12px; align-items: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  main { flex: 1 1 auto; min-height: 0; padding: 12px 16px; display: grid; grid-template-columns: 1.15fr 1fr 0.95fr; gap: 12px; }
+  .col { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; box-shadow: 0 1px 6px rgba(34,32,29,.03); display: flex; flex-direction: column; min-height: 0; }
+  .card.grow { flex: 1 1 0; }
+  .card.ratio-6 { flex: 1.35 1 0; }
+  .card.ratio-4 { flex: 0.95 1 0; }
+  .card h2 { flex: 0 0 auto; margin: 0 0 8px; font-size: 13.5px; display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--ink); }
+  .scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-right: 4px; }
+  .scroll::-webkit-scrollbar, .filter-bar::-webkit-scrollbar { width: 5px; height: 5px; }
+  .scroll::-webkit-scrollbar-thumb, .filter-bar::-webkit-scrollbar-thumb { background: #d9d2c7; border-radius: 999px; }
+  .badge { font-size: 11px; font-weight: 500; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); white-space: nowrap; }
+  .tab { border: 1px solid var(--line); background: #faf8f4; color: var(--muted); border-radius: 999px; padding: 3px 10px; font-size: 12px; cursor: pointer; white-space: nowrap; transition: all .15s; }
+  .tab:hover { border-color: #c8bfb2; color: var(--ink); }
   .tab.active { background: var(--ink); color: #fff; border-color: var(--ink); }
-  pre.md { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 13.5px; color: #33302c; }
-  .evt { padding: 8px 0; border-bottom: 1px dashed var(--line); font-size: 13.5px; }
+  .thought-item { border-left: 3px solid var(--accent); background: #fcfaf7; border-radius: 0 8px 8px 0; padding: 9px 11px; margin-bottom: 8px; }
+  .thought-head { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--muted); margin-bottom: 4px; gap: 6px; }
+  .thought-os { font-size: 13.5px; color: var(--ink); font-weight: 500; margin: 3px 0 6px; }
+  .thought-ctx { font-size: 11.5px; color: var(--muted); border-top: 1px dashed var(--line); padding-top: 5px; }
+  .warmth-wrap { flex: 0 0 auto; margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid #f0ece5; font-size: 12px; color: var(--muted); }
+  .warmth-bar { height: 6px; background: #eee8df; border-radius: 999px; overflow: hidden; margin-top: 5px; }
+  .warmth-fill { height: 100%; background: linear-gradient(90deg, #e29578, #c96a4b); border-radius: 999px; transition: width .35s ease; }
+  pre.md { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 12.5px; color: #33302c; line-height: 1.55; }
+  .sub-label { font-size: 11.5px; font-weight: 600; color: var(--muted); margin: 0 0 4px; }
+  .divider { border: 0; border-top: 1px dashed var(--line); margin: 9px 0; }
+  .evt { padding: 7px 0; border-bottom: 1px dashed var(--line); font-size: 12.5px; }
   .evt:last-child { border-bottom: none; }
-  .evt-time { font-weight: 600; color: var(--accent); margin-right: 6px; font-size: 12.5px; }
-  .arc { background: #f4f8f7; border: 1px solid #d9eae5; border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; font-size: 13px; }
-  .empty { color: var(--muted); font-size: 13px; }
+  .evt-time { font-weight: 600; color: var(--accent); margin-right: 5px; font-size: 11.5px; }
+  .arc { background: #f4f8f7; border: 1px solid #d9eae5; border-radius: 8px; padding: 7px 10px; margin-bottom: 7px; font-size: 12px; }
+  .empty { color: var(--muted); font-size: 12.5px; padding: 6px 0; }
+  @media (max-width: 1024px) {
+    body { height: auto; overflow: auto; }
+    main { grid-template-columns: 1fr; }
+    .card { max-height: 460px; }
+  }
 </style>
 </head>
 <body>
 <header>
   <div class="brand"><span class="dot"></span><span id="title">实时内心看板</span></div>
+  <div class="filter-bar" id="global-tabs"></div>
   <div class="meta-bar">
-    <span id="outfit">穿搭加载中...</span>
+    <span id="outfit"></span>
     <span id="clock">同步中...</span>
   </div>
 </header>
 <main>
   <div class="col">
-    <section class="card">
-      <h2>实时内心独白（嘴上说的 vs 心里想的）<span class="badge" id="mood-badge">待更新</span></h2>
-      <div class="tabs" id="thought-tabs"></div>
+    <section class="card grow">
+      <h2>实时内心独白（嘴上 vs 心里）<span class="badge" id="mood-badge">待更新</span></h2>
       <div id="warmth-box"></div>
-      <div id="thoughts-list"><div class="empty">聊一轮后这里会实时浮现她的第一人称心里话...</div></div>
-    </section>
-    <section class="card">
-      <h2>今日世界时间轴 & 多日支线 <span class="badge" id="evt-count">0 条</span></h2>
-      <div id="arcs-list"></div>
-      <div id="events-list"><div class="empty">今日暂无世界事件</div></div>
+      <div class="scroll" id="thoughts-list"><div class="empty">聊一轮后这里会实时浮现她的第一人称心里话...</div></div>
     </section>
   </div>
   <div class="col">
-    <section class="card">
-      <h2>四层人物印象卡（含实时好奇心）</h2>
-      <div class="tabs" id="people-tabs"></div>
-      <pre class="md" id="person-md">暂无人物档案</pre>
+    <section class="card ratio-6">
+      <h2>四层人物印象卡 <span class="badge" id="person-badge">-</span></h2>
+      <div class="scroll"><pre class="md" id="person-md">暂无人物档案</pre></div>
     </section>
-    <section class="card">
-      <h2>此刻状态（now.md）</h2>
-      <pre class="md" id="now-md">加载中...</pre>
+    <section class="card ratio-4">
+      <h2>此刻状态 & 今日前情</h2>
+      <div class="scroll">
+        <div class="sub-label">now.md</div>
+        <pre class="md" id="now-md">加载中...</pre>
+        <hr class="divider" />
+        <div class="sub-label">today_summary.md</div>
+        <pre class="md" id="today-md">暂无</pre>
+      </div>
     </section>
-    <section class="card">
-      <h2>今日前情摘要（today_summary.md）</h2>
-      <pre class="md" id="today-md">暂无</pre>
+  </div>
+  <div class="col">
+    <section class="card grow">
+      <h2>今日世界时间轴 & 支线 <span class="badge" id="evt-count">0 条</span></h2>
+      <div class="scroll">
+        <div id="arcs-list"></div>
+        <div id="events-list"><div class="empty">今日暂无世界事件</div></div>
+      </div>
     </section>
   </div>
 </main>
@@ -106,19 +126,22 @@ async function refresh(){
     const r = await fetch('/api/state', {cache:'no-store'});
     const d = await r.json();
     document.getElementById('title').textContent = (d.self_name || 'Agent') + ' · 实时内心看板';
-    document.getElementById('outfit').textContent = d.outfit ? ('今日穿搭：' + d.outfit) : '';
-    document.getElementById('clock').textContent = '更新于 ' + (d.updated_at || '');
+    document.getElementById('outfit').textContent = d.outfit ? ('穿搭：' + d.outfit) : '';
+    document.getElementById('clock').textContent = (d.updated_at || '').slice(11);
     document.getElementById('now-md').textContent = d.now_md || '暂无';
     document.getElementById('today-md').textContent = d.today_summary || '暂无';
 
     const people = d.people || {};
+    const pNames = Object.keys(people);
     const allThs = (d.inner_thoughts || []).slice().reverse();
-    const nameSet = new Set(Object.keys(people));
+    const nameSet = new Set(pNames);
     allThs.forEach(t => { if (t.speaker_name) nameSet.add(t.speaker_name); });
     const allNames = Array.from(nameSet);
 
     if (thoughtFilter !== '__ALL__' && !nameSet.has(thoughtFilter)) thoughtFilter = '__ALL__';
-    document.getElementById('thought-tabs').innerHTML =
+    if (!selectedPerson || !people[selectedPerson]) selectedPerson = pNames[0] || null;
+
+    document.getElementById('global-tabs').innerHTML =
       `<button class="tab ${thoughtFilter==='__ALL__'?'active':''}" onclick="pickFilter('__ALL__')">全部</button>` +
       allNames.map(n =>
         `<button class="tab ${n===thoughtFilter?'active':''}" onclick="pickFilter('${esc(n)}')">${esc(n)}</button>`
@@ -127,37 +150,32 @@ async function refresh(){
     const ths = thoughtFilter === '__ALL__' ? allThs : allThs.filter(t => t.speaker_name === thoughtFilter);
     if(ths.length){
       const top = ths[0];
-      document.getElementById('mood-badge').textContent = (top.mood || '平静') + ' · 温度 ' + (top.warmth ?? '-') + '/100';
+      document.getElementById('mood-badge').textContent = (top.mood || '平静') + ' · ' + (top.warmth ?? '-') + '/100';
       document.getElementById('warmth-box').innerHTML =
-        `<div style="font-size:12px;color:var(--muted);margin-bottom:10px;">对「${esc(top.speaker_name)}」实时心动/亲近温度：<b>${top.warmth ?? '-'}</b> / 100<div class="warmth-bar"><div class="warmth-fill" style="width:${Math.max(0,Math.min(100,top.warmth||0))}%"></div></div></div>`;
-      document.getElementById('thoughts-list').innerHTML = ths.slice(0,15).map(t=>`
+        `<div class="warmth-wrap">对「${esc(top.speaker_name)}」实时温度：<b>${top.warmth ?? '-'}</b> / 100<div class="warmth-bar"><div class="warmth-fill" style="width:${Math.max(0,Math.min(100,top.warmth||0))}%"></div></div></div>`;
+      document.getElementById('thoughts-list').innerHTML = ths.slice(0,25).map(t=>`
         <div class="thought-item">
           <div class="thought-head">
-            <span><b style="cursor:pointer" onclick="pickFilter('${esc(t.speaker_name)}')">${esc(t.speaker_name)}</b> · ${esc(t.date)} ${esc(t.time)}</span>
+            <span><b style="cursor:pointer" onclick="pickFilter('${esc(t.speaker_name)}')">${esc(t.speaker_name)}</b> · ${esc((t.time||'').slice(0,5))}</span>
             <span class="badge">${esc(t.mood || '平静')} · ${t.warmth ?? '-'}</span>
           </div>
           <div class="thought-os">「${esc(t.thought)}」</div>
-          <div class="thought-ctx">TA说：${esc(t.user_said)}<br/>她回：${esc(t.bot_said)}</div>
+          <div class="thought-ctx">TA：${esc(t.user_said)}<br/>她：${esc(t.bot_said)}</div>
         </div>`).join('');
     } else {
-      document.getElementById('mood-badge').textContent = '暂无记录';
+      document.getElementById('mood-badge').textContent = '待更新';
       document.getElementById('warmth-box').innerHTML = '';
       document.getElementById('thoughts-list').innerHTML =
         `<div class="empty">${thoughtFilter==='__ALL__' ? '聊一轮后这里会实时浮现她的第一人称心里话...' : '暂时还没有关于「' + esc(thoughtFilter) + '」的实时内心独白'}</div>`;
     }
 
-    const pNames = Object.keys(people);
-    if(pNames.length){
-      if(!selectedPerson || !people[selectedPerson]) selectedPerson = pNames[0];
-      document.getElementById('people-tabs').innerHTML = pNames.map(n=>
-        `<button class="tab ${n===selectedPerson?'active':''}" onclick="pickPerson('${esc(n)}')">${esc(n)}</button>`
-      ).join('');
-      document.getElementById('person-md').textContent = people[selectedPerson] || '';
-    }
+    const activeP = (thoughtFilter !== '__ALL__' && people[thoughtFilter]) ? thoughtFilter : selectedPerson;
+    document.getElementById('person-badge').textContent = activeP || '暂无';
+    document.getElementById('person-md').textContent = (activeP && people[activeP]) ? people[activeP] : '暂无该好友档案';
 
     const arcs = d.active_arcs || [];
     document.getElementById('arcs-list').innerHTML = arcs.map(a=>
-      `<div class="arc"><b>支线「${esc(a.title)}」</b><div style="margin-top:4px;color:var(--muted)">${esc((a.steps||[]).slice(-1)[0] || '')}</div></div>`
+      `<div class="arc"><b>支线「${esc(a.title)}」</b><div style="margin-top:3px;color:var(--muted)">${esc((a.steps||[]).slice(-1)[0] || '')}</div></div>`
     ).join('');
 
     const evts = (d.world_events || []).slice().reverse();
@@ -168,7 +186,6 @@ async function refresh(){
   }catch(e){}
 }
 function pickFilter(n){ thoughtFilter = n; if (n !== '__ALL__') selectedPerson = n; refresh(); }
-function pickPerson(n){ selectedPerson = n; thoughtFilter = n; refresh(); }
 refresh();
 setInterval(refresh, 4000);
 </script>
