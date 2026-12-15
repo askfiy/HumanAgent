@@ -115,28 +115,155 @@ class WikiCompiler:
                 logger.warning("[%s] fallback compiler also failed: %r", tag, e2)
                 return None
 
-    async def ingest_chat_delta(self, chat_id: str, *, chat_name: str, is_group: bool) -> None:
-        """Lightweight post-conversation update: refreshes today_summary.md and guards person wikis."""
-        msgs = self.mem.get_short_messages(chat_id, limit=30)
-        if len(msgs) < 2:
+    async def _call_text_llm(self, prompt: str, *, temperature: float = 0.3, max_tokens: int = 1600, timeout: float = 45.0, tag: str = "Compiler") -> str:
+        models: list[str] = []
+        for m in (self.llm.compiler_model_name, self.llm.model_name, self.llm.fallback_model_name):
+            if m and m not in models:
+                models.append(m)
+        for m_name in models:
+            try:
+                resp = await asyncio.wait_for(
+                    self.llm.client.chat.completions.create(
+                        model=m_name,
+                        messages=[{"role": "user", "content": prompt}],
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                    ),
+                    timeout=timeout,
+                )
+                txt = str((resp.choices[0].message.content or "") if resp.choices else "").strip()
+                txt = re.sub(r"^```(?:markdown|md|text)?\s*|\s*```$", "", txt, flags=re.I).strip()
+                if txt:
+                    return txt
+            except Exception as e:
+                logger.warning("[%s] (model=%s) failed: %r", tag, m_name, e)
+        return ""
+
+    def _read_persona_context(self) -> str:
+        if self.agents_path.exists():
+            try:
+                return self.agents_path.read_text(encoding="utf-8", errors="replace").strip()[:1200]
+            except Exception:
+                pass
+        return "（普通26岁上班族女生）"
+
+    async def summarize_chat_episode(
+        self,
+        chat_id: str,
+        *,
+        chat_name: str,
+        is_group: bool,
+        msgs: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Stage 1: Appends a strictly OBJECTIVE factual summary of unsummarized turns to chats/<chat_id>.jsonl."""
+        batch = msgs if msgs is not None else self.mem.get_unsummarized_messages(chat_id, limit=80)
+        if len(batch) < 3:
+            return None
+        scope_lbl = f"群聊「{chat_name}」" if is_group else f"私聊「{chat_name}」"
+        date_str = str(batch[-1].get("date") or today_str())
+        t0 = str(batch[0].get("time") or "")[:5]
+        t1 = str(batch[-1].get("time") or "")[:5]
+        time_range = f"{t0}-{t1}" if (t0 and t1 and t0 != t1) else (t1 or t0 or "00:00")
+
+        prev_items = self.mem.get_chat_summaries(chat_id, limit=2)
+        prev_summaries = (
+            "\n".join(f"- [{it.get('date','')[5:]} {it.get('time_range','')}] {it.get('summary','')}" for it in prev_items)
+            if prev_items
+            else "（无）"
+        )
+        transcript = "\n".join(
+            f"[{str(m.get('time') or '')[:5]}] {m.get('sender_name') or ('我' if m.get('role') == 'assistant' else '对方')}: {str(m.get('text') or '').strip()}"
+            for m in batch
+        )
+        prompt = self.prompts.render(
+            "compiler.summarize_chat_objective",
+            scope_lbl=scope_lbl,
+            date_str=date_str,
+            time_range=time_range,
+            prev_summaries=prev_summaries,
+            transcript=transcript[:6000],
+        )
+        summary = await self._call_text_llm(prompt, temperature=0.2, max_tokens=2400, timeout=50.0, tag="ObjSummary")
+        if not summary or summary.upper().startswith("SKIP") or len(summary) < 12:
+            return None
+        rec = await self.mem.append_chat_summary(
+            chat_id,
+            chat_name=chat_name,
+            date_str=date_str,
+            time_range=time_range,
+            last_msg_ts=float(batch[-1].get("ts") or 0.0),
+            msg_count=len(batch),
+            summary=summary,
+        )
+        logger.info("[ObjSummary] %s [%s %s] (%d msgs) -> %s", scope_lbl, date_str, time_range, len(batch), summary[:90])
+        return rec
+
+    async def evaluate_person_card(self, chat_id: str, *, person_name: str) -> str:
+        """Stage 2: Re-evaluates the agent's SUBJECTIVE person card strictly from accumulated objective summaries."""
+        obj_text = self.mem.format_chat_summaries(chat_id, limit=30, max_chars=4500)
+        if not obj_text:
+            return ""
+        card_path = self.mem.resolve_person_wiki_path(person_name, chat_id)
+        old_card = card_path.read_text(encoding="utf-8", errors="replace").strip() if card_path.exists() else "（初次建档，暂无旧卡）"
+        prompt = self.prompts.render(
+            "compiler.evaluate_person_card",
+            person_name=person_name,
+            persona_context=self._read_persona_context(),
+            objective_summaries=obj_text,
+            old_card=old_card[:1400],
+        )
+        new_card = await self._call_text_llm(prompt, temperature=0.45, max_tokens=3072, timeout=75.0, tag="PersonEval")
+        if not new_card or len(new_card) < 80 or "##" not in new_card:
+            return ""
+        card_path.parent.mkdir(parents=True, exist_ok=True)
+        card_path.write_text(new_card.strip() + "\n", encoding="utf-8")
+        # Append concise audit line to wiki/log.md
+        try:
+            log_p = self.mem.wiki_dir / "log.md"
+            rel = str(card_path.relative_to(self.mem.root)).replace("\\", "/")
+            line = f"- [{now_dt().strftime('%Y-%m-%d %H:%M')}] 更新 `{rel}`：基于客观聊天摘要重评主观印象\n"
+            with log_p.open("a", encoding="utf-8") as f:
+                f.write(line)
+        except Exception:
+            pass
+        logger.info("[PersonEval] %s updated (%d chars)", card_path.name, len(new_card))
+        return new_card
+
+    def _refresh_today_summary_from_chats(self) -> None:
+        """Rebuilds lightweight today_summary.md directly from today's objective chat summaries (zero extra LLM cost)."""
+        td = today_str()
+        entries: list[tuple[float, str]] = []
+        if self.mem.chats_dir.exists():
+            for fp in self.mem.chats_dir.glob("*.jsonl"):
+                try:
+                    for ln in fp.read_text(encoding="utf-8", errors="replace").splitlines():
+                        ln = ln.strip()
+                        if not ln:
+                            continue
+                        obj = json.loads(ln)
+                        if isinstance(obj, dict) and obj.get("date") == td and obj.get("summary"):
+                            ts = float(obj.get("last_msg_ts") or obj.get("ts") or 0.0)
+                            cn = str(obj.get("chat_name") or "")
+                            tr = str(obj.get("time_range") or "")
+                            sm = str(obj.get("summary") or "").strip()
+                            entries.append((ts, f"- [{tr}][{cn}] {sm}"))
+                except Exception:
+                    continue
+        if not entries:
             return
+        entries.sort(key=lambda x: x[0])
+        body = f"日期：{td}\n" + "\n".join(x[1] for x in entries[-10:]) + "\n"
+        self.mem.today_summary_path.write_text(body, encoding="utf-8")
+
+    async def ingest_chat_delta(self, chat_id: str, *, chat_name: str, is_group: bool) -> None:
+        """Two-stage memory maintenance: (1) Objective per-chat summary append; (2) Subjective person card evaluation."""
         async with self._lock:
-            transcript = "\n".join(
-                f"[{m.get('time', '')}] {m.get('sender_name', '')}: {m.get('text', '')}"
-                for m in msgs
-            )
-            scope_lbl = f"群聊「{chat_name}」" if is_group else f"私聊「{chat_name}」"
-            prompt = self.prompts.render(
-                "compiler.ingest_chat_delta",
-                now_hm=now_dt().strftime("%Y-%m-%d %H:%M"),
-                scope_lbl=scope_lbl,
-                existing_people=self.mem.list_files("wiki/people"),
-                td=today_str(),
-                transcript=transcript,
-            )
-            out = await self._run_with_fallback(prompt, max_turns=8, tag="WikiDelta")
-            if out is not None:
-                logger.info("[WikiDelta] %s -> %s", scope_lbl, out[:100])
+            rec = await self.summarize_chat_episode(chat_id, chat_name=chat_name, is_group=is_group)
+            if rec is None:
+                return
+            self._refresh_today_summary_from_chats()
+            if not is_group and chat_name:
+                await self.evaluate_person_card(chat_id, person_name=chat_name)
 
     async def daily_compile(self, date_str: str | None = None) -> bool:
         """Compiles one full day's raw/YYYY/MM/DD.jsonl into timeline/ + rolling INDEX.md + wiki/."""

@@ -93,8 +93,15 @@ _HTML_PAGE = r"""<!doctype html>
   </div>
   <div class="col">
     <section class="card ratio-6">
-      <h2>四层人物印象卡 <span class="badge" id="person-badge">-</span></h2>
-      <div class="scroll"><pre class="md" id="person-md">暂无人物档案</pre></div>
+      <h2>
+        <span style="display:flex;gap:6px;align-items:center;">
+          <button class="tab active" id="tab-card" onclick="switchPersonView('card')">主观印象卡</button>
+          <button class="tab" id="tab-obj" onclick="switchPersonView('obj')">客观摘要</button>
+        </span>
+        <span class="badge" id="person-badge">-</span>
+      </h2>
+      <div class="scroll" id="person-card-box"><pre class="md" id="person-md">暂无人物档案</pre></div>
+      <div class="scroll" id="person-obj-box" style="display:none;"><pre class="md" id="person-obj-md">暂无该会话客观摘要</pre></div>
     </section>
     <section class="card ratio-4">
       <h2>
@@ -129,9 +136,17 @@ _HTML_PAGE = r"""<!doctype html>
 <script>
 let selectedPerson = null;
 let thoughtFilter = '__ALL__';
+let personView = 'card';
 let midMode = 'diary';
 let selectedDiary = null;
 function esc(s){return (s||'').replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));}
+function switchPersonView(v){
+  personView = v;
+  document.getElementById('tab-card').classList.toggle('active', v==='card');
+  document.getElementById('tab-obj').classList.toggle('active', v==='obj');
+  document.getElementById('person-card-box').style.display = v==='card' ? '' : 'none';
+  document.getElementById('person-obj-box').style.display = v==='obj' ? '' : 'none';
+}
 function switchMid(m){
   midMode = m;
   document.getElementById('tab-diary').classList.toggle('active', m==='diary');
@@ -192,6 +207,9 @@ async function refresh(){
     const activeP = (thoughtFilter !== '__ALL__' && people[thoughtFilter]) ? thoughtFilter : selectedPerson;
     document.getElementById('person-badge').textContent = activeP || '暂无';
     document.getElementById('person-md').textContent = (activeP && people[activeP]) ? people[activeP] : '暂无该好友档案';
+    const cSums = d.chat_summaries || {};
+    const objLines = (activeP && cSums[activeP]) ? cSums[activeP] : '';
+    document.getElementById('person-obj-md').textContent = objLines || '暂无该好友的客观聊天摘要';
 
     const diaries = d.diaries || [];
     if(diaries.length){
@@ -278,6 +296,25 @@ class MindDashboardServer:
                 except Exception:
                     pass
 
+        chat_summaries: dict[str, str] = {}
+        if self.mem.chats_dir.exists():
+            for fp in sorted(self.mem.chats_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
+                try:
+                    lines: list[str] = []
+                    cname = ""
+                    for ln in fp.read_text(encoding="utf-8", errors="replace").splitlines():
+                        ln = ln.strip()
+                        if not ln:
+                            continue
+                        obj = json.loads(ln)
+                        if isinstance(obj, dict) and obj.get("summary"):
+                            cname = str(obj.get("chat_name") or cname or fp.stem)
+                            lines.append(f"[{str(obj.get('date',''))[5:]} {obj.get('time_range','')}] {obj.get('summary')}")
+                    if cname and lines:
+                        chat_summaries[cname] = "\n\n".join(lines[-25:])
+                except Exception:
+                    continue
+
         return {
             "self_name": self.self_name,
             "updated_at": now_dt().strftime("%Y-%m-%d %H:%M:%S"),
@@ -287,6 +324,7 @@ class MindDashboardServer:
             "inner_thoughts": self.mem.get_recent_inner_thoughts(limit=25),
             "diaries": self.mem.list_diaries(limit=30),
             "people": people,
+            "chat_summaries": chat_summaries,
             "world_events": world_events,
             "active_arcs": active_arcs,
         }

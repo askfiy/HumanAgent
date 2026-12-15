@@ -11,10 +11,11 @@
 - **微内核 + 全外挂插件架构**：`core/` 不含任何具体人设、城市或 IM 硬编码，通过 `ChannelProtocol` / `ContextProtocol` / `ActionProtocol` / `VoiceProviderProtocol` / `ImageProviderProtocol` 灵活扩展，同时原生支持标准 **MCP Server**（`stdio` / `streamable-http`）。
 - **透明白盒 Markdown 记忆系统（无黑盒向量库）**：
   - `raw/YYYY/MM/DD.jsonl`：不可变原始聊天与事件底稿，支持关键词/日期全文反查（`recall_memory`）；
-  - `today_summary.md` + `recent_media.json`：日内滚动前情摘要与最近 20 条收发图片队列，消除日内失忆；
+  - `chats/<chat_id>.jsonl`：按会话只增不覆写的**客观聊天摘要层**（每段新对话自动提炼第三人称纯客观事实并直接注入该会话上下文，彻底防止高频长聊滚动失忆）；
+  - `today_summary.md` + `recent_media.json`：由客观摘要零成本派生的当日总览与最近 20 条收发图片队列；
   - `timeline/YYYY/MM/DD.md` + 逐级 `INDEX.md`：每晚自动将全天压缩摘要归档为三层日期时间线（支持多模型自动降级重试与失败退避）；
-  - `diary/YYYY/MM/DD.md`：每晚睡前通读全天完整 JSON 原始记录（聊天/生活/世界事件/内心独白）后，以第一人称写下 240~380 字私密睡前日记，并在本地看板中支持按日期切换翻阅；
-  - `wiki/people/<人名>.md`：**四层活人印象卡**（`此刻温度` + `心里好奇想了解 TA 的事` + `关系脉络` + `长期底色与稳定认知`），自带动态好奇心队列驱动双向探索，只沉淀真实印象与克制克己的情感标尺，不记老妈子流水账、也不因近因覆盖洗掉旧底色。
+  - `diary/YYYY/MM/DD.md`：每晚睡前通读全天完整 JSON 原始记录（聊天/生活/世界事件/内心独白）后，以第一人称写下私密日记，并在本地看板中支持按日期切换翻阅；
+  - `wiki/people/<人名>.md`：**主观四层印象卡**（`此刻温度` + `心里好奇想了解 TA 的事` + `关系脉络` + `我对 TA 的主观评价与底色`），严格基于该会话的**全部客观聊天摘要**全局重评，彻底告别“单次拌嘴毒化人物卡”的恶性循环。
 - **自主生物钟与动态生活节拍**：`LifeScheduler` 根据 `now.md` 里的自主唤醒时间运行，睡眠时段零 Token 消耗；日常可自主推进作息、发朋友圈（支持 1~3 图）、刷朋友圈与主动私聊熟人。
 - **结构化场景感知 + 多日连续剧世界导演（`WorldEventsContext`）**：
   - **结构化 `in_scene` 门控**：由 `update_now(in_scene=True/False, scene_name=...)` 显式维护当前是否身处外出/活动现场（入睡或 3 小时自动过期），彻底避免“嘴上聊到下周末火锅/昨晚脱口秀”就误触发 `scene` 轨；

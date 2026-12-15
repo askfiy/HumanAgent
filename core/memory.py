@@ -66,6 +66,7 @@ class MemorySystem:
     def __init__(self, mem_root: Path) -> None:
         self.root = Path(mem_root)
         self.raw_dir = self.root / "raw"
+        self.chats_dir = self.root / "chats"
         self.timeline_dir = self.root / "timeline"
         self.diary_dir = self.root / "diary"
         self.wiki_dir = self.root / "wiki"
@@ -89,7 +90,7 @@ class MemorySystem:
         self._hydrate_recent_short_windows()
 
     def _ensure_dirs(self) -> None:
-        for d in (self.root, self.raw_dir, self.timeline_dir, self.diary_dir, self.wiki_dir, self.people_dir, self.groups_dir):
+        for d in (self.root, self.raw_dir, self.chats_dir, self.timeline_dir, self.diary_dir, self.wiki_dir, self.people_dir, self.groups_dir):
             d.mkdir(parents=True, exist_ok=True)
 
     def ensure_initialized(self, *, initial_self_md: str = "", initial_global_md: str = "") -> None:
@@ -287,8 +288,8 @@ class MemorySystem:
                         continue
                     win = self._short_windows.setdefault(cid, [])
                     win.append(rec)
-                    if len(win) > 60:
-                        self._short_windows[cid] = win[-60:]
+                    if len(win) > 80:
+                        self._short_windows[cid] = win[-80:]
             except Exception as e:
                 logger.debug("Hydrate raw %s skipped: %s", rp, e)
 
@@ -381,8 +382,8 @@ class MemorySystem:
         }
         win = self._short_windows.setdefault(chat_id, [])
         win.append(rec)
-        if len(win) > 60:
-            self._short_windows[chat_id] = win[-60:]
+        if len(win) > 80:
+            self._short_windows[chat_id] = win[-80:]
 
         rp = self._raw_path_for(dt)
         line = json.dumps(rec, ensure_ascii=False) + "\n"
@@ -813,6 +814,120 @@ class MemorySystem:
         except Exception:
             return ""
 
+    # ── Per-Chat Append-Only Objective Episode Summaries (Facts Layer, Strictly Separated from Subjective Cards) ──
+
+    def chat_summary_path(self, chat_id: str) -> Path:
+        return self.chats_dir / f"{_safe_filename(chat_id)}.jsonl"
+
+    def get_chat_summaries(self, chat_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
+        p = self.chat_summary_path(chat_id)
+        if not p.exists():
+            return []
+        out: list[dict[str, Any]] = []
+        try:
+            for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                obj = json.loads(ln)
+                if isinstance(obj, dict) and obj.get("summary"):
+                    out.append(obj)
+        except Exception:
+            pass
+        return out[-limit:] if limit > 0 else out
+
+    def get_last_summarized_ts(self, chat_id: str) -> float:
+        items = self.get_chat_summaries(chat_id, limit=5)
+        if not items:
+            return 0.0
+        return max(float(it.get("last_msg_ts") or 0.0) for it in items)
+
+    async def append_chat_summary(
+        self,
+        chat_id: str,
+        *,
+        chat_name: str,
+        date_str: str,
+        time_range: str,
+        last_msg_ts: float,
+        msg_count: int,
+        summary: str,
+    ) -> dict[str, Any]:
+        rec = {
+            "ts": time.time(),
+            "date": date_str,
+            "time_range": time_range,
+            "chat_id": chat_id,
+            "chat_name": chat_name,
+            "last_msg_ts": float(last_msg_ts),
+            "msg_count": int(msg_count),
+            "summary": (summary or "").strip()[:300],
+        }
+        p = self.chat_summary_path(chat_id)
+        line = json.dumps(rec, ensure_ascii=False) + "\n"
+        async with self._lock:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(self._append_line_sync, p, line)
+        return rec
+
+    def format_chat_summaries(self, chat_id: str, *, limit: int = 24, max_chars: int = 2600) -> str:
+        items = self.get_chat_summaries(chat_id, limit=limit)
+        if not items:
+            return ""
+        lines: list[str] = []
+        for it in items:
+            d_short = str(it.get("date") or "")[5:]  # MM-DD
+            tr = str(it.get("time_range") or "")
+            sm = str(it.get("summary") or "").strip()
+            if sm:
+                lines.append(f"- [{d_short} {tr}] {sm}")
+        if not lines:
+            return ""
+        joined = "\n".join(lines)
+        if len(joined) <= max_chars:
+            return joined
+        # Preserve earliest anchor summaries + most recent summaries so early facts (job, first meet) are never dropped!
+        head_budget = max_chars // 3
+        tail_budget = max_chars - head_budget - 40
+        head_out, h_len = [], 0
+        for ln in lines:
+            if h_len + len(ln) + 1 > head_budget:
+                break
+            head_out.append(ln)
+            h_len += len(ln) + 1
+        tail_out, t_len = [], 0
+        for ln in reversed(lines[len(head_out):]):
+            if t_len + len(ln) + 1 > tail_budget:
+                break
+            tail_out.append(ln)
+            t_len += len(ln) + 1
+        tail_out.reverse()
+        return "\n".join(head_out) + "\n...（中间段落已归档，可按需 recall_memory 细查）...\n" + "\n".join(tail_out)
+
+    def get_unsummarized_messages(self, chat_id: str, *, limit: int = 80) -> list[dict[str, Any]]:
+        """Returns chronological messages in `chat_id` newer than the last objective summary watermark."""
+        last_ts = self.get_last_summarized_ts(chat_id)
+        msgs = self.get_short_messages(chat_id, limit=limit)
+        return [m for m in msgs if float(m.get("ts") or 0.0) > last_ts + 0.001]
+
+    def resolve_person_wiki_path(self, speaker_name: str, speaker_id: str = "") -> Path:
+        """Finds an existing person wiki path (matching trailing-dot variants) or returns a clean new path."""
+        names = [n for n in (speaker_name, (self._meta.get("people_map") or {}).get(speaker_id), speaker_id) if n]
+        if self.people_dir.exists():
+            for nm in names:
+                for stem in (str(nm).strip(), _safe_filename(str(nm))):
+                    if not stem or "/" in stem or "\\" in stem or ".." in stem:
+                        continue
+                    p = self.people_dir / f"{stem}.md"
+                    if p.exists():
+                        return p
+            norm_targets = {_safe_filename(str(nm)).lower() for nm in names if _safe_filename(str(nm))}
+            for p in sorted(self.people_dir.glob("*.md")):
+                if _safe_filename(p.stem).lower() in norm_targets:
+                    return p
+        base_nm = _safe_filename(speaker_name or speaker_id or "unknown")
+        return self.people_dir / f"{base_nm}.md"
+
     def _match_wiki_in_dir(self, directory: Path, names: list[str], *, max_chars: int = 1200) -> str:
         if not directory.exists():
             return ""
@@ -885,13 +1000,18 @@ class MemorySystem:
         if mo_idx and "暂无历史归档" not in mo_idx:
             parts.append(f"### 近期记忆索引（查某天原话、跨月旧事或搜某件事哪天发生，可调 recall_memory）\n{mo_idx}")
 
-        # Relevant person / group Wiki (full awareness, no artificial stripping!)
+        # Relevant chat objective summaries + subjective person/group Wiki (facts & feelings cleanly separated!)
         if chat_id:
+            obj_sum = self.format_chat_summaries(chat_id, limit=24, max_chars=2400)
+            if obj_sum:
+                parts.append(
+                    f"### 与当前会话的客观聊天记录摘要（按时间归档的客观事实，以此为准、不遗忘前情也别无故旧事重提）\n{obj_sum}"
+                )
             if is_group:
                 c = self.ensure_chat(chat_id, is_group=True)
                 g_wiki = self._find_group_wiki(chat_id, str(c.get("name") or ""))
                 if g_wiki:
-                    parts.append(f"### 当前群聊档案\n{g_wiki}")
+                    parts.append(f"### 当前群聊印象档案\n{g_wiki}")
                 members = c.get("members") or {}
                 m_profiles: list[str] = []
                 for mwx, mnm in list(members.items())[:8]:
@@ -899,11 +1019,11 @@ class MemorySystem:
                     if pw:
                         m_profiles.append(pw[:450])
                 if m_profiles:
-                    parts.append("### 群里相关朋友的档案\n" + "\n---\n".join(m_profiles))
+                    parts.append("### 群里相关朋友的主观印象卡\n" + "\n---\n".join(m_profiles))
             else:
                 pw = self._find_person_wiki(speaker_name, speaker_id or chat_id)
                 if pw:
-                    parts.append(f"### 对方档案（{speaker_name or chat_id[:10]}）\n{pw}")
+                    parts.append(f"### 我对「{speaker_name or chat_id[:10]}」的主观印象卡（基于客观相处形成的个人感受与评价）\n{pw}")
 
         # Only show wiki directory map once real entity pages exist beyond starter self/global
         has_extra_wiki = any(self.people_dir.glob("*.md")) or any(self.groups_dir.glob("*.md"))

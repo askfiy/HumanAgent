@@ -548,8 +548,8 @@ class HumanAgentEngine:
                 img_hint=img_hint,
             )
 
-            # Build continuous recent conversation timeline (44 turns keeps morning-to-afternoon continuity)
-            short_msgs = self.mem.get_short_messages(chat_id, limit=44)
+            # Build continuous recent conversation timeline (56 turns + per-chat objective summaries prevent mid-day amnesia)
+            short_msgs = self.mem.get_short_messages(chat_id, limit=56)
             new_start = max(0, len(short_msgs) - len(snapshot))
             lines: list[str] = []
             prev_ts = 0.0
