@@ -813,27 +813,40 @@ class MemorySystem:
         except Exception:
             return ""
 
+    def _match_wiki_in_dir(self, directory: Path, names: list[str], *, max_chars: int = 1200) -> str:
+        if not directory.exists():
+            return ""
+        raw_names = [str(n or "").strip() for n in names if str(n or "").strip()]
+        if not raw_names:
+            return ""
+        # 1. Fast exact path hits (both raw name and sanitized stem — handles nicknames with trailing dots like "xxx.")
+        for nm in raw_names:
+            for stem in (nm, _safe_filename(nm)):
+                if not stem or "/" in stem or "\\" in stem or ".." in stem:
+                    continue
+                p = directory / f"{stem}.md"
+                if p.exists():
+                    return self._read_text_trim(p, max_chars)
+        # 2. Normalized stem scan (handles files saved as "name..md" when _safe_filename stripped trailing dots)
+        norm_targets = {_safe_filename(nm).lower() for nm in raw_names if _safe_filename(nm)}
+        for p in sorted(directory.glob("*.md")):
+            if _safe_filename(p.stem).lower() in norm_targets:
+                return self._read_text_trim(p, max_chars)
+        return ""
+
     def _find_person_wiki(self, speaker_name: str, speaker_id: str) -> str:
-        candidates = []
+        names: list[str] = []
         if speaker_name:
-            candidates.append(self.people_dir / f"{_safe_filename(speaker_name)}.md")
+            names.append(speaker_name)
         if speaker_id:
             mapped = (self._meta.get("people_map") or {}).get(speaker_id)
             if mapped:
-                candidates.append(self.people_dir / f"{_safe_filename(mapped)}.md")
-            candidates.append(self.people_dir / f"{_safe_filename(speaker_id)}.md")
-        for p in candidates:
-            if p.exists():
-                return self._read_text_trim(p, 1200)
-        return ""
+                names.append(str(mapped))
+            names.append(speaker_id)
+        return self._match_wiki_in_dir(self.people_dir, names, max_chars=1400)
 
     def _find_group_wiki(self, chat_id: str, chat_name: str) -> str:
-        for nm in (chat_name, chat_id):
-            if nm:
-                p = self.groups_dir / f"{_safe_filename(nm)}.md"
-                if p.exists():
-                    return self._read_text_trim(p, 1200)
-        return ""
+        return self._match_wiki_in_dir(self.groups_dir, [chat_name, chat_id], max_chars=1400)
 
     def build_memory_context(
         self,
@@ -1123,6 +1136,7 @@ class MemorySystem:
         # 3. Person/group filename match + full-text keyword search across wiki/, timeline/, and raw/
         tokens = [t.lower() for t in re.split(r"[\s,，、/]+", q) if t.strip()]
         q_low = q.lower()
+        q_norm = _safe_filename(q).lower()
         sections: list[str] = []
 
         # 3a. Wiki / Timeline filename match
@@ -1130,7 +1144,9 @@ class MemorySystem:
             for f in sorted(self.wiki_dir.rglob("*.md")):
                 if f.name.lower() in ("index.md", "log.md"):
                     continue
-                if q_low in f.stem.lower():
+                stem_low = f.stem.lower()
+                stem_norm = _safe_filename(f.stem).lower()
+                if q_low in stem_low or (q_norm and q_norm in stem_norm):
                     rel = str(f.relative_to(self.root)).replace("\\", "/")
                     sections.append(f"=== 档案: {rel} ===\n" + self._read_text_trim(f, 1600))
                     if len(sections) >= 2:
@@ -1160,6 +1176,19 @@ class MemorySystem:
 
         # 3c. Full-text reverse-chronological search across raw/**/*.jsonl (gives exact date + HH:MM + original quotes!)
         raw_hits = self._search_raw_jsonl(tokens, date_filter=df, max_hits=8)
+        if len(raw_hits) < 2:
+            # Fallback for unspaced Chinese phrases (e.g. "自己练的模型" -> 2-char content bigrams)
+            stop_bi = {"什么", "怎么", "自己", "我们", "你们", "他们", "就是", "一个", "不是", "可以", "还是", "没有", "已经", "那个", "这个"}
+            extra_toks: list[str] = []
+            for tok in tokens:
+                cjk = "".join(re.findall(r"[\u4e00-\u9fff]+", tok))
+                if len(cjk) >= 4:
+                    for i in range(len(cjk) - 1):
+                        bi = cjk[i : i + 2]
+                        if bi not in stop_bi and bi not in extra_toks:
+                            extra_toks.append(bi)
+            if extra_toks:
+                raw_hits = self._search_raw_jsonl(tokens + extra_toks[:8], date_filter=df, max_hits=8)
         if raw_hits:
             sections.append("=== 原始聊天记录命中（含准确日期与时间） ===\n" + "\n".join(raw_hits))
 
