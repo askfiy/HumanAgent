@@ -72,6 +72,7 @@ def build_runtime(
         llm=llm,
         self_display_name=str(cfg.get("self_name") or "晓晓"),
         bot_aliases=list(cfg.get("aliases") or ["晓晓", "鹓"]),
+        speech_check=bool(cfg.get("speech_check", True)),
     )
 
     # 1. Channel

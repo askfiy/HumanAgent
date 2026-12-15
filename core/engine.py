@@ -73,6 +73,7 @@ class HumanAgentEngine:
         llm: LLMRuntime,
         self_display_name: str = "我",
         bot_aliases: list[str] | None = None,
+        speech_check: bool = True,
     ) -> None:
         self.agents_path = Path(agents_path or background_path or "AGENTS.md")
         self.background_path = self.agents_path  # backwards-compatible alias
@@ -83,6 +84,7 @@ class HumanAgentEngine:
         self.compiler = WikiCompiler(memory, llm, prompts=self.prompts)
         self.self_display_name = self_display_name
         self.bot_aliases = [a for a in (bot_aliases or []) if a]
+        self.speech_check = bool(speech_check)
 
         self.channel: ChannelProtocol | None = None
         self.voice_provider: VoiceProviderProtocol | None = None
@@ -636,6 +638,9 @@ class HumanAgentEngine:
             # Consume ONLY the processed snapshot messages (never swallow newer arrivals!)
             has_more = self._consume_snapshot(chat_id, len(snapshot))
 
+            if self.speech_check and raw_out and "[SILENT]" not in raw_out.upper():
+                raw_out = await self._polish_speech_if_needed(raw_out, batch_texts)
+
             bubbles = split_bubbles(raw_out)
             if self.channel:
                 for idx, b in enumerate(bubbles):
@@ -709,6 +714,44 @@ class HumanAgentEngine:
             if has_more:
                 cur_v = self._chat_versions.get(chat_id, 0)
                 asyncio.create_task(self._process_chat_turn(chat_id, is_group=is_group, target_version=cur_v))
+
+    async def _polish_speech_if_needed(self, draft: str, batch_texts: list[str]) -> str:
+        """Minimal-edit Chinese fluency & logic proofreader before sending (defaults to PASS)."""
+        cleaned_draft = "\n".join(clean_speech(ln) for ln in (draft or "").splitlines() if clean_speech(ln))
+        # Skip short punchy replies (<14 chars) so fast 1-liners stay zero-latency and untouched
+        if len(cleaned_draft) < 14:
+            return draft
+        recent_user = "\n".join(f"- {t[:120]}" for t in (batch_texts or [])[-3:] if t.strip()) or "（无）"
+        prompt = self.prompts.render("chat.speech_check", recent_user=recent_user, draft=cleaned_draft)
+        if not prompt:
+            return draft
+        model_name = str(getattr(self.llm, "compiler_model_name", "") or self.llm.model_name).strip()
+        try:
+            resp = await asyncio.wait_for(
+                self.llm.client.chat.completions.create(
+                    model=model_name,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.12,
+                    max_tokens=900,
+                ),
+                timeout=8.0,
+            )
+            out = str((resp.choices[0].message.content or "") if resp.choices else "").strip()
+            if not out or out.upper().startswith("PASS"):
+                return draft
+            if out.upper().startswith("FIX|"):
+                fixed = out.split("|", 1)[1].strip()
+                # Safety guardrails: keep reasonable length and never leak AI meta-words
+                if (
+                    fixed
+                    and 0.45 * len(cleaned_draft) <= len(fixed) <= 1.7 * len(cleaned_draft) + 12
+                    and not any(bad in fixed.lower() for bad in ("ai", "大模型", "提示词", "机器人", "草稿"))
+                ):
+                    logger.info("[SpeechCheck] Fixed awkward reply: %r -> %r", cleaned_draft[:60], fixed[:60])
+                    return fixed
+        except Exception as e:
+            logger.debug("[SpeechCheck] Skipped due to %r", e)
+        return draft
 
     async def _send_afterthought_later(
         self,

@@ -3,6 +3,7 @@ self_name: 晓晓
 agents_file: AGENTS.md
 prompts_file: prompts.yaml
 system_file: ""
+speech_check: true
 aliases:
   - 晓晓
   - 崔晓晓
