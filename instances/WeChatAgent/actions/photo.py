@@ -189,10 +189,14 @@ class TakePhotoAction:
         "properties": {
             "scene": {
                 "type": "string",
-                "description": "想拍的具体画面描述，例如：工位窗边iPhone前置自拍比个小爱心笑得眉眼弯弯 / 家里客厅iPhone定时延迟拍摄半身照双手比心微笑 / 汤圆蹲在毛毯上眼巴巴看镜头（纯拍猫） / 暖光桌上的热拿铁与甜品（纯美食静物，不要手入镜）",
+                "description": "想新拍的具体画面描述（若要直接重发刚拍过或刚发朋友圈的原图，改填 reuse_photo_id 即可）",
+            },
+            "reuse_photo_id": {
+                "type": "string",
+                "description": "可选：从手机最近拍过的相册原图里直接重发，填 'latest'、相册ID 或画面关键词（如 '烤红薯'），确保与朋友圈/私聊是完全同一张图",
             },
         },
-        "required": ["scene"],
+        "required": [],
     }
     scopes = ("chat",)
 
@@ -210,11 +214,87 @@ class TakePhotoAction:
         self.instance_dir = Path(instance_dir)
         self.entities_path = self.instance_dir / "assets" / "refs" / "entities.yaml"
         self.recent_poses_path = Path(recent_poses_path) if recent_poses_path else (self.instance_dir / "data" / "recent_poses.json")
+        self.camera_roll_dir = self.instance_dir / "data" / "camera_roll"
+        self.camera_roll_index = self.camera_roll_dir / "index.json"
         self.weather_ctx = weather_ctx
         self.outfit_store = outfit_store
         self.prompts = prompts
         self._pose_lock = asyncio.Lock()
         self._available = True
+
+    def _load_camera_roll(self) -> list[dict[str, Any]]:
+        if self.camera_roll_index.exists():
+            try:
+                data = json.loads(self.camera_roll_index.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return [x for x in data if isinstance(x, dict)]
+            except Exception:
+                pass
+        return []
+
+    def _save_to_camera_roll(self, jb64: str, caption: str) -> str:
+        """Persists every generated photo into the agent's phone camera roll so DM & Moments can reuse the EXACT same photo."""
+        try:
+            self.camera_roll_dir.mkdir(parents=True, exist_ok=True)
+            from core.memory import now_dt
+            dt = now_dt()
+            pid = f"p_{dt.strftime('%H%M%S')}_{random.randint(100, 999)}"
+            fname = f"{pid}.jpg"
+            raw = base64.b64decode(jb64.split(",", 1)[-1])
+            (self.camera_roll_dir / fname).write_bytes(raw)
+            items = self._load_camera_roll()
+            items.append({
+                "id": pid,
+                "date": dt.strftime("%Y-%m-%d"),
+                "time": dt.strftime("%H:%M:%S"),
+                "file": fname,
+                "caption": (caption or "")[:120],
+            })
+            # Prune oldest files beyond 24 entries
+            if len(items) > 24:
+                for old in items[:-24]:
+                    try:
+                        (self.camera_roll_dir / str(old.get("file") or "")).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                items = items[-24:]
+            tmp = self.camera_roll_index.with_suffix(".tmp")
+            tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.camera_roll_index)
+            return pid
+        except Exception as e:
+            logger.debug("Camera roll save skipped: %r", e)
+            return ""
+
+    def get_camera_roll_photo(self, selector: str = "latest") -> tuple[str | None, str]:
+        """Retrieves an exact original photo from phone camera roll by 'latest', exact id, or caption keyword."""
+        items = self._load_camera_roll()
+        if not items:
+            return None, ""
+        sel = (selector or "latest").strip()
+        picked: dict[str, Any] | None = None
+        if sel.lower() in ("latest", "last", "recent", "最新", "刚才", "刚才那张", "上一张"):
+            picked = items[-1]
+        else:
+            for it in reversed(items):
+                if str(it.get("id") or "") == sel:
+                    picked = it
+                    break
+            if picked is None:
+                for it in reversed(items):
+                    if sel in str(it.get("caption") or ""):
+                        picked = it
+                        break
+        if not picked:
+            return None, ""
+        fp = self.camera_roll_dir / str(picked.get("file") or "")
+        if not fp.exists():
+            return None, ""
+        try:
+            jb64 = base64.b64encode(fp.read_bytes()).decode("ascii")
+            return jb64, str(picked.get("caption") or "")
+        except Exception:
+            return None, ""
 
     def _load_recent_poses(self) -> list[dict[str, str]]:
         if self.recent_poses_path.exists():
@@ -480,18 +560,33 @@ class TakePhotoAction:
                     last_caption = ans.split("|", 1)[1].strip()[:90]
                 elif ans and not ans.upper().startswith("RETRY"):
                     last_caption = ans.strip()[:90]
+            self._save_to_camera_roll(jb64, last_caption)
             return jb64, last_caption
+        if last_b64:
+            self._save_to_camera_roll(last_b64, last_caption)
         return last_b64, last_caption
 
     async def run(self, args: dict[str, Any], env: dict[str, Any]) -> ActionResult:
+        reuse_id = str(args.get("reuse_photo_id") or "").strip()
+        if reuse_id:
+            jb64, caption = self.get_camera_roll_photo(reuse_id)
+            if jb64:
+                return ActionResult(
+                    ok=True,
+                    text=f"已从手机相册直接发出原图（{caption}），顺口配一句短话即可。",
+                    attachments=[Attachment(kind="image", data_b64=jb64, caption=caption)],
+                )
         city = str(getattr(self.weather_ctx, "city", "") or "日常")
         scene = str(args.get("scene") or f"{city}随手拍").strip()
         jb64, caption = await self.generate_with_check(scene, env.get("llm"))
         if not jb64:
             return ActionResult(ok=False, text="刚刚手机相机卡了一下没拍成，直接用文字聊吧")
+        items = self._load_camera_roll()
+        pid = str(items[-1].get("id") or "") if items else ""
+        pid_note = f"，已自动存进手机相册 id={pid}" if pid else ""
         return ActionResult(
             ok=True,
-            text=f"已经拍好并附带发出了这张照片（实际拍到的画面：{caption}），请顺口自然配一句极短的话，别重复描述整张图。",
+            text=f"已经拍好并附带发出了这张照片（实际拍到的画面：{caption}{pid_note}；如果待会儿要拿这张原图发朋友圈，直接传 reuse_recent_photos=['latest'] 即可复用原图），请顺口自然配一句极短的话，别重复描述整张图。",
             attachments=[Attachment(kind="image", data_b64=jb64, caption=caption)],
         )
 

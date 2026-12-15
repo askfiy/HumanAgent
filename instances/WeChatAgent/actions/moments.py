@@ -87,13 +87,21 @@ class PostMomentAction:
                 "type": "string",
                 "description": "自然有温度的朋友圈文案（15~80字，记录今天的生活碎片、小开心和真实心情，像真女生发朋友圈，可带1~2个自然表情或换行，不写成干巴巴汇报，不泄对方隐私）",
             },
+            "reuse_recent_photos": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "强烈推荐！如果要把你刚才拍过发给别人（或手机相册里已有）的原图直接拿去发朋友圈，直接传 ['latest']（或具体相册ID/画面关键词，如 ['烤红薯']）"
+                    "即可复用完全相同的原图，绝不要重新拍一张长得不一样的！可与 photo_scenes 混搭（总计最多 3 张）。"
+                ),
+            },
             "photo_scenes": {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    "可选：1~3 张明亮温馨好看的生活照画面描述。"
-                    "发朋友圈请优先以自己为主角多用 iPhone 前置自拍或 iPhone 定时延迟拍摄（摆自然生动的动作：如比心/比小爱心、比耶眨眼、单手托腮微笑、捧着热咖啡看镜头、和汤圆合照等，不呆板）；"
-                    "多图时可搭配 1~2 张干净的纯风景、纯美食或纯拍汤圆萌照（纯静物/风景/单拍猫时不要单独露一只手入镜，严禁漆黑路边或阴郁画面）。"
+                    "可选：需要新拍的 1~3 张明亮温馨好看的生活照画面描述（如果已经用 reuse_recent_photos 复用了刚拍的原图，这里只填需要额外补拍的图或直接留空）。"
+                    "发朋友圈请优先以自己为主角多用自然自拍或定时延迟拍摄（摆自然生动的动作，不呆板）；"
+                    "多图时可搭配 1~2 张干净的纯风景、纯美食或纯拍汤圆萌照（纯静物/风景/单拍猫时不要单独露一只手入镜）。"
                 ),
             },
             "photo_scene": {
@@ -120,6 +128,13 @@ class PostMomentAction:
         if not txt:
             return ActionResult(ok=False, text="朋友圈内容为空")
 
+        raw_reuse = args.get("reuse_recent_photos")
+        reuse_keys: list[str] = []
+        if isinstance(raw_reuse, list):
+            reuse_keys = [str(x).strip() for x in raw_reuse if str(x).strip()][:3]
+        elif isinstance(raw_reuse, str) and raw_reuse.strip():
+            reuse_keys = [raw_reuse.strip()]
+
         raw_scenes = args.get("photo_scenes")
         scenes: list[str] = []
         if isinstance(raw_scenes, list):
@@ -130,8 +145,18 @@ class PostMomentAction:
 
         imgs: list[str] = []
         captions: list[str] = []
+        if reuse_keys and self.photo_action and hasattr(self.photo_action, "get_camera_roll_photo"):
+            for rk in reuse_keys:
+                if len(imgs) >= 3:
+                    break
+                jb64, cap = self.photo_action.get_camera_roll_photo(rk)
+                if jb64:
+                    imgs.append(jb64)
+                    captions.append(cap or f"原图:{rk}")
         if scenes and self.photo_action:
             for sc in scenes:
+                if len(imgs) >= 3:
+                    break
                 jb64, cap = await self.photo_action.generate_with_check(sc, env.get("llm"))
                 if jb64:
                     imgs.append(jb64)
