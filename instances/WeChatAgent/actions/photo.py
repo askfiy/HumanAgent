@@ -356,6 +356,16 @@ class TakePhotoAction:
         elif is_rainy or is_overcast:
             clean_q = re.sub(r"(?:大太阳|阳光灿烂|晴朗阳光|夕阳|晚霞)", "阴雨柔光", clean_q)
 
+        is_mirror = any(k in clean_q for k in ("对镜", "镜子"))
+        # Strip literal "iPhone/手机/前置摄像头" nouns from non-mirror image prompts so diffusion NEVER draws her holding a phone!
+        if not is_mirror:
+            clean_q = re.sub(
+                r"(?:用\s*)?(?:iPhone|iphone|苹果手机|智能手机|手机)?\s*(?:前置摄像头|前置|定时延迟拍摄|延迟拍摄|定时拍|倒计时拍摄|手持自拍|举着手机)",
+                "自然近中景直视镜头",
+                clean_q,
+            )
+            clean_q = re.sub(r"(?:iPhone|iphone|手机)", "", clean_q).strip()
+
         indoor_kws = ("室内", "家里", "客厅", "沙发", "房间", "卧室", "书桌", "咖啡馆", "咖啡店", "店里", "餐厅", "厨房", "床", "罐头", "猫窝", "工位", "商场")
         outdoor_kws = ("街", "巷", "西湖", "江边", "公园", "马路", "路边", "室外", "户外", "夜市", "天桥", "扫街", "外面", "雨中", "打伞", "断桥", "运河", "湿地")
         is_outdoor = any(k in clean_q for k in outdoor_kws) and not any(k in clean_q for k in indoor_kws)
@@ -388,13 +398,15 @@ class TakePhotoAction:
         explicit_pose_kws = ("比心", "爱心", "比耶", "剪刀手", "托腮", "托下巴", "wink", "眨眼", "捧着", "拢发", "拨头发", "伸懒腰", "插兜", "抱臂", "抱猫", "抱着")
         if pose_override.strip():
             pose = pose_override.strip()
-        elif any(k in clean_q for k in ("对镜", "镜子")):
+            if not is_mirror:
+                pose = re.sub(r"(?:手机立在[^，。,；;]*[，。,；;]?|iPhone|iphone|手机|前置摄像头)", "", pose).strip("，。,；; ")
+        elif is_mirror:
             pose = "自然对镜自拍半身构图，姿态灵动舒展、神态明媚自然"
         elif any(k in clean_q for k in explicit_pose_kws):
-            if any(k in clean_q for k in ("延迟", "定时", "倒计时")):
-                pose = "iPhone 定时延迟拍摄半身生活照视角，构图端正自然、笑容生动有亲和力"
-            elif any(k in clean_q for k in ("前置", "自拍")):
-                pose = "iPhone 前置摄像头微斜上方手持自拍近中景视角，神态生动有互动感"
+            if any(k in scene for k in ("延迟", "定时", "倒计时")):
+                pose = "固定机位水平半身生活照镜头视角，构图端正自然、笑容生动有亲和力"
+            elif any(k in scene for k in ("前置", "自拍")):
+                pose = "微斜上方近中景亲切直视镜头自拍视角，神态生动有互动感"
             else:
                 pose = random.choice(cam_angles)
         else:
@@ -441,11 +453,18 @@ class TakePhotoAction:
             last_b64 = jb64
             if llm:
                 cat_guard = str(((self._load_entities().get("cat") or {}).get("vision_guard")) or "")
+                is_mirror_scene = any(k in scene for k in ("对镜", "镜子"))
+                selfie_guard = (
+                    "，且非对镜自拍画面里绝不能出现女生自己手里拿着/举着手机的样子（手持手机就是第三人称穿帮）"
+                    if (subject in ("selfie", "selfie_with_cat") and not is_mirror_scene)
+                    else ""
+                )
                 scene_guard = "，且纯景物/美食画面里绝不能出现突兀单独伸出来的一只手或胳膊" if subject == "scene" else ""
                 check_prompt = self.prompts.render(
                     "photo.vision_check",
                     day_night_req="现在已经天黑（窗外或户外必须是黑夜，绝不能是亮堂大白天）" if is_dark else "白天自然光",
                     scene=scene,
+                    selfie_extra=selfie_guard,
                     scene_extra=scene_guard,
                     cat_extra=cat_guard if subject in ("cat", "selfie_with_cat") else "",
                 )
