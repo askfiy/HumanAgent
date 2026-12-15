@@ -176,11 +176,17 @@ class DailyOutfitContext:
 
 class TakePhotoAction:
     name = "take_photo"
-    description = "现场拍一张真实自然的生活照（自拍、拍猫咪汤圆、人猫合照、杭州街景/美食/咖啡等），会自动结合此刻杭州真实天气和白天/黑夜出图。"
+    description = (
+        "现场拍一张真实自然的生活照（多以自己为主角用 iPhone 前置自拍或定时延迟拍摄，自然做比心/比耶/托腮/wink/捧杯微笑等生动动作；"
+        "也可单独拍可爱的橘白猫汤圆、人猫合照、纯风景或美食静物——拍风景/美食/单拍猫时不要单独伸一只手入镜），会自动结合此刻杭州真实天气和天色出图。"
+    )
     input_schema = {
         "type": "object",
         "properties": {
-            "scene": {"type": "string", "description": "想拍的具体画面描述，如：在家里沙发上随手自拍 / 汤圆蹲在毛毯上眼巴巴看镜头 / 窗外雨夜灯火"},
+            "scene": {
+                "type": "string",
+                "description": "想拍的具体画面描述，例如：工位窗边iPhone前置自拍比个小爱心笑得眉眼弯弯 / 家里客厅iPhone定时延迟拍摄半身照双手比心微笑 / 汤圆蹲在毛毯上眼巴巴看镜头（纯拍猫） / 暖光桌上的热拿铁与甜品（纯美食静物，不要手入镜）",
+            },
         },
         "required": ["scene"],
     }
@@ -282,9 +288,22 @@ class TakePhotoAction:
             if rp.exists():
                 refs.append(rp)
 
-        poses = list(self.prompts.get("photo.selfie_poses", [])) or ["自然随手自拍视角"]
+        poses = list(self.prompts.get("photo.selfie_poses", [])) or ["iPhone 前置自拍微俯近中景视角，自然微笑看镜头"]
+        cam_angles = list(self.prompts.get("photo.selfie_camera_angles", [])) or ["iPhone 前置自拍视角"]
         angles = list(self.prompts.get("photo.cat_angles", [])) or ["自然近景特写"]
-        pose = "自然对镜自拍构图" if any(k in clean_q for k in ("对镜", "镜子")) else random.choice(poses)
+        explicit_pose_kws = ("比心", "爱心", "比耶", "剪刀手", "托腮", "托下巴", "wink", "眨眼", "捧着", "拢发", "拨头发", "伸懒腰", "插兜", "抱臂", "抱猫", "抱着")
+        if any(k in clean_q for k in ("对镜", "镜子")):
+            pose = "自然对镜自拍半身构图，姿态灵动舒展、神态明媚自然"
+        elif any(k in clean_q for k in explicit_pose_kws):
+            # Caller already described a concrete gesture/pose; pair with realistic selfie/timer camera framing only
+            if any(k in clean_q for k in ("延迟", "定时", "倒计时")):
+                pose = "iPhone 定时延迟拍摄半身生活照视角，构图端正自然、笑容生动有亲和力"
+            elif any(k in clean_q for k in ("前置", "自拍")):
+                pose = "iPhone 前置摄像头微斜上方手持自拍近中景视角，神态生动有互动感"
+            else:
+                pose = random.choice(cam_angles)
+        else:
+            pose = random.choice(poses)
         angle = random.choice(angles)
 
         prompt = self.prompts.render(
@@ -317,10 +336,12 @@ class TakePhotoAction:
             last_b64 = jb64
             if llm:
                 cat_guard = str(((self._load_entities().get("cat") or {}).get("vision_guard")) or "")
+                scene_guard = "，且纯景物/美食画面里绝不能出现突兀单独伸出来的一只手或胳膊" if subject == "scene" else ""
                 check_prompt = self.prompts.render(
                     "photo.vision_check",
                     day_night_req="现在已经天黑（窗外或户外必须是黑夜，绝不能是亮堂大白天）" if is_dark else "白天自然光",
                     scene=scene,
+                    scene_extra=scene_guard,
                     cat_extra=cat_guard if subject in ("cat", "selfie_with_cat") else "",
                 )
                 ans = await llm.vision_inspect(jb64, check_prompt, max_tokens=500)
