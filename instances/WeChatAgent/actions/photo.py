@@ -200,14 +200,108 @@ class TakePhotoAction:
         weather_ctx: Any,
         outfit_store: DailyOutfitStore,
         prompts: PromptStore,
+        recent_poses_path: Path | None = None,
     ) -> None:
         self.provider = provider
         self.instance_dir = Path(instance_dir)
         self.entities_path = self.instance_dir / "assets" / "refs" / "entities.yaml"
+        self.recent_poses_path = Path(recent_poses_path) if recent_poses_path else (self.instance_dir / "data" / "recent_poses.json")
         self.weather_ctx = weather_ctx
         self.outfit_store = outfit_store
         self.prompts = prompts
+        self._pose_lock = asyncio.Lock()
         self._available = True
+
+    def _load_recent_poses(self) -> list[dict[str, str]]:
+        if self.recent_poses_path.exists():
+            try:
+                data = json.loads(self.recent_poses_path.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return [x for x in data if isinstance(x, dict)][-10:]
+            except Exception:
+                pass
+        return []
+
+    def _save_recent_pose(self, tag: str, pose_cn: str) -> None:
+        try:
+            items = self._load_recent_poses()
+            items.append({"date": today_str(), "tag": tag[:16], "pose_cn": pose_cn[:120]})
+            self.recent_poses_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.recent_poses_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(items[-10:], ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.recent_poses_path)
+        except Exception as e:
+            logger.debug("Failed saving recent_poses.json: %r", e)
+
+    async def _plan_dynamic_pose(self, *, scene: str, subject: str, outfit: str, llm: Any) -> str:
+        """Uses LLM to invent a fresh, non-repeating iPhone selfie/timer pose per shot."""
+        if any(k in scene for k in ("对镜", "镜子")):
+            return "自然对镜自拍半身构图，姿态灵动舒展、神态明媚自然"
+
+        async with self._pose_lock:
+            recent = self._load_recent_poses()
+            recent_lines = (
+                "\n".join(f"- [{r.get('tag', '')}] {r.get('pose_cn', '')}" for r in recent[-8:])
+                if recent
+                else "（暂无历史记录，可自由发挥）"
+            )
+            if llm is not None:
+                subject_label = "女生与橘白猫合照自拍" if subject == "selfie_with_cat" else "女生个人自拍/定时延迟拍"
+                prompt = self.prompts.render(
+                    "photo.pose_generate_prompt",
+                    scene=scene,
+                    subject_label=subject_label,
+                    outfit=outfit,
+                    recent_poses=recent_lines,
+                )
+                models_to_try: list[str] = []
+                for m in (
+                    getattr(llm, "compiler_model_name", ""),
+                    getattr(llm, "model_name", ""),
+                    getattr(llm, "fallback_model_name", ""),
+                ):
+                    ms = str(m or "").strip()
+                    if ms and ms not in models_to_try:
+                        models_to_try.append(ms)
+                for m_name in models_to_try:
+                    try:
+                        resp = await asyncio.wait_for(
+                            llm.client.chat.completions.create(
+                                model=m_name,
+                                messages=[{"role": "user", "content": prompt}],
+                                temperature=0.92,
+                                top_p=0.9,
+                                max_tokens=1200,
+                            ),
+                            timeout=22.0,
+                        )
+                        raw = str((resp.choices[0].message.content or "") if resp.choices else "").strip()
+                        if not raw:
+                            continue
+                        raw_clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
+                        tag, pose_cn = "", ""
+                        try:
+                            obj = json.loads(raw_clean)
+                            if isinstance(obj, dict):
+                                tag = clean_speech(str(obj.get("tag") or ""))
+                                pose_cn = clean_speech(str(obj.get("pose_cn") or ""))
+                        except Exception:
+                            m_p = re.search(r'"pose_cn"\s*:\s*"([^"]+)"', raw_clean)
+                            pose_cn = clean_speech(m_p.group(1) if m_p else "")
+                        if pose_cn and len(pose_cn) >= 12:
+                            self._save_recent_pose(tag or pose_cn[:8], pose_cn)
+                            logger.info("Dynamic pose planned [%s]: %s", tag or "auto", pose_cn)
+                            return pose_cn
+                    except Exception as e:
+                        logger.debug("Dynamic pose planning (model=%s) failed: %r", m_name, e)
+
+            # Fallback to static pool, avoiding recently used ones
+            poses = list(self.prompts.get("photo.selfie_poses", [])) or ["iPhone 前置自拍微俯近中景视角，自然微笑看镜头"]
+            used_texts = {str(r.get("pose_cn") or "") for r in recent[-5:]}
+            fresh = [p for p in poses if p not in used_texts] or poses
+            picked = random.choice(fresh)
+            self._save_recent_pose("fallback", picked)
+            return picked
 
     def is_available(self) -> bool:
         return self._available
@@ -235,7 +329,7 @@ class TakePhotoAction:
             key = "day_default"
         return self.prompts.render(f"photo.lighting.{key}")
 
-    def build_prompt_and_refs(self, scene: str) -> tuple[str, str, list[Path], bool]:
+    def build_prompt_and_refs(self, scene: str, *, pose_override: str = "") -> tuple[str, str, list[Path], bool]:
         entities = self._load_entities()
         self_cfg = entities.get("self") or {}
         cat_cfg = entities.get("cat") or {}
@@ -292,10 +386,11 @@ class TakePhotoAction:
         cam_angles = list(self.prompts.get("photo.selfie_camera_angles", [])) or ["iPhone 前置自拍视角"]
         angles = list(self.prompts.get("photo.cat_angles", [])) or ["自然近景特写"]
         explicit_pose_kws = ("比心", "爱心", "比耶", "剪刀手", "托腮", "托下巴", "wink", "眨眼", "捧着", "拢发", "拨头发", "伸懒腰", "插兜", "抱臂", "抱猫", "抱着")
-        if any(k in clean_q for k in ("对镜", "镜子")):
+        if pose_override.strip():
+            pose = pose_override.strip()
+        elif any(k in clean_q for k in ("对镜", "镜子")):
             pose = "自然对镜自拍半身构图，姿态灵动舒展、神态明媚自然"
         elif any(k in clean_q for k in explicit_pose_kws):
-            # Caller already described a concrete gesture/pose; pair with realistic selfie/timer camera framing only
             if any(k in clean_q for k in ("延迟", "定时", "倒计时")):
                 pose = "iPhone 定时延迟拍摄半身生活照视角，构图端正自然、笑容生动有亲和力"
             elif any(k in clean_q for k in ("前置", "自拍")):
@@ -322,10 +417,20 @@ class TakePhotoAction:
         return prompt, subject, refs, is_dark
 
     async def generate_with_check(self, scene: str, llm: Any) -> tuple[str | None, str]:
-        """Generates a photo and runs a fast Vision quality check (1 retry)."""
+        """Generates a photo with LLM-planned non-repeating selfie poses and fast Vision quality check."""
         if not await self.provider.health():
             return None, ""
-        prompt, subject, refs, is_dark = self.build_prompt_and_refs(scene)
+        entities = self._load_entities()
+        subj_preview = _detect_subject(scene, entities)
+        pose_override = ""
+        if subj_preview in ("selfie", "selfie_with_cat"):
+            pose_override = await self._plan_dynamic_pose(
+                scene=scene,
+                subject=subj_preview,
+                outfit=self.outfit_store.get_today_outfit(),
+                llm=llm,
+            )
+        prompt, subject, refs, is_dark = self.build_prompt_and_refs(scene, pose_override=pose_override)
         last_b64: str | None = None
         last_caption = scene
         for attempt in range(2):
