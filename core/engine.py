@@ -703,6 +703,16 @@ class HumanAgentEngine:
 
             # Trigger lightweight wiki delta ingest every 6 turns in active chat OR after 3 min quiet!
             c_name = speaker_name if not is_group else str(self.mem.ensure_chat(chat_id, True).get("name") or chat_id[:12])
+            if not is_group and bubbles:
+                asyncio.create_task(
+                    self._record_inner_thought(
+                        chat_id=chat_id,
+                        speaker_id=speaker_id,
+                        speaker_name=speaker_name,
+                        user_said="；".join(t for t in batch_texts[-3:] if t.strip()),
+                        bot_said=" / ".join(bubbles),
+                    )
+                )
             self._turns_since_delta[chat_id] = self._turns_since_delta.get(chat_id, 0) + 1
             if self._turns_since_delta[chat_id] >= 6:
                 self._turns_since_delta[chat_id] = 0
@@ -714,6 +724,55 @@ class HumanAgentEngine:
             if has_more:
                 cur_v = self._chat_versions.get(chat_id, 0)
                 asyncio.create_task(self._process_chat_turn(chat_id, is_group=is_group, target_version=cur_v))
+
+    async def _record_inner_thought(
+        self,
+        *,
+        chat_id: str,
+        speaker_id: str,
+        speaker_name: str,
+        user_said: str,
+        bot_said: str,
+    ) -> None:
+        """Background 0-latency first-person inner monologue recorder for transparent mind inspection."""
+        try:
+            pw = self.mem._find_person_wiki(speaker_name, speaker_id or chat_id) if hasattr(self.mem, "_find_person_wiki") else ""
+            prompt = self.prompts.render(
+                "chat.inner_thought",
+                speaker_name=speaker_name or "对方",
+                person_brief=(pw[:450] if pw else "（初识好友）"),
+                user_said=user_said[:180],
+                bot_said=bot_said[:220],
+            )
+            if not prompt:
+                return
+            model_name = str(getattr(self.llm, "compiler_model_name", "") or self.llm.model_name).strip()
+            resp = await asyncio.wait_for(
+                self.llm.client.chat.completions.create(
+                    model=model_name,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.75,
+                    max_tokens=700,
+                ),
+                timeout=15.0,
+            )
+            raw = str((resp.choices[0].message.content or "") if resp.choices else "").strip()
+            if not raw:
+                return
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict) and obj.get("thought"):
+                await self.mem.append_inner_thought(
+                    chat_id=chat_id,
+                    speaker_name=speaker_name,
+                    mood=str(obj.get("mood") or "平静"),
+                    warmth=int(obj.get("warmth") or 60),
+                    thought=str(obj.get("thought") or ""),
+                    user_said=user_said,
+                    bot_said=bot_said,
+                )
+        except Exception as e:
+            logger.debug("[InnerThought] skipped: %r", e)
 
     async def _polish_speech_if_needed(self, draft: str, batch_texts: list[str]) -> str:
         """Minimal-edit Chinese fluency & logic proofreader before sending (defaults to PASS)."""

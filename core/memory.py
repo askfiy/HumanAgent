@@ -73,6 +73,7 @@ class MemorySystem:
         self.now_path = self.root / "now.md"
         self.today_summary_path = self.root / "today_summary.md"
         self.media_queue_path = self.root / "recent_media.json"
+        self.inner_thoughts_path = self.root / "inner_thoughts.jsonl"
         self.meta_path = self.root / "chat_meta.json"
 
         self._lock = asyncio.Lock()
@@ -393,6 +394,53 @@ class MemorySystem:
             if media_item:
                 await asyncio.to_thread(self._save_recent_media_sync)
         await self.save_meta()
+
+    async def append_inner_thought(
+        self,
+        *,
+        chat_id: str,
+        speaker_name: str,
+        mood: str,
+        warmth: int,
+        thought: str,
+        user_said: str = "",
+        bot_said: str = "",
+    ) -> None:
+        """Appends a real-time first-person inner thought entry to inner_thoughts.jsonl."""
+        dt = now_dt()
+        rec = {
+            "ts": time.time(),
+            "date": dt.strftime("%Y-%m-%d"),
+            "time": dt.strftime("%H:%M:%S"),
+            "chat_id": chat_id,
+            "speaker_name": speaker_name,
+            "mood": (mood or "")[:16],
+            "warmth": max(0, min(100, int(warmth or 50))),
+            "thought": (thought or "").strip()[:220],
+            "user_said": (user_said or "").strip()[:120],
+            "bot_said": (bot_said or "").strip()[:140],
+        }
+        line = json.dumps(rec, ensure_ascii=False) + "\n"
+        async with self._lock:
+            self.inner_thoughts_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.inner_thoughts_path.open("a", encoding="utf-8") as f:
+                f.write(line)
+
+    def get_recent_inner_thoughts(self, limit: int = 25) -> list[dict[str, Any]]:
+        if not self.inner_thoughts_path.exists():
+            return []
+        out: list[dict[str, Any]] = []
+        try:
+            for ln in self.inner_thoughts_path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                obj = json.loads(ln)
+                if isinstance(obj, dict):
+                    out.append(obj)
+        except Exception:
+            pass
+        return out
 
     async def append_raw_note(self, category: str, text: str, extra: dict[str, Any] | None = None) -> None:
         dt = now_dt()

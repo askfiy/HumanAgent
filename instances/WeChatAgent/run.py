@@ -16,6 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
 if str(INSTANCE_DIR) not in sys.path:
     sys.path.insert(0, str(INSTANCE_DIR))
 
+from core.dashboard import MindDashboardServer
 from core.engine import HumanAgentEngine
 from core.llm_factory import LLMRuntime
 from core.memory import MemorySystem
@@ -173,11 +174,11 @@ def build_runtime(
         if not cli_mode
         else None
     )
-    return engine, scheduler, weather_ctx, moment_watcher, outfit_store, clock_ctx
+    return engine, scheduler, weather_ctx, moment_watcher, outfit_store, clock_ctx, int(cfg.get("dashboard_port") or 0)
 
 
 async def amain(args: argparse.Namespace) -> None:
-    engine, scheduler, weather_ctx, moment_watcher, outfit_store, clock_ctx = build_runtime(
+    engine, scheduler, weather_ctx, moment_watcher, outfit_store, clock_ctx, dash_port = build_runtime(
         INSTANCE_DIR / "config.yaml", cli_mode=args.cli
     )
 
@@ -211,11 +212,26 @@ async def amain(args: argparse.Namespace) -> None:
             await engine.channel.start(engine.on_inbound_event)
         else:
             assert engine.channel is not None
+            dashboard = (
+                MindDashboardServer(
+                    memory=engine.mem,
+                    self_name=engine.self_display_name,
+                    port=dash_port,
+                    world_events_dir=INSTANCE_DIR / "data" / "world_events",
+                    outfit_getter=outfit_store.get_today_outfit,
+                )
+                if dash_port > 0
+                else None
+            )
+            if dashboard:
+                dashboard.start()
             sched_task = asyncio.create_task(scheduler.run_forever())
             watcher_task = asyncio.create_task(moment_watcher.run_forever()) if moment_watcher else None
             try:
                 await engine.channel.start(engine.on_inbound_event)
             finally:
+                if dashboard:
+                    dashboard.stop()
                 scheduler.stop()
                 sched_task.cancel()
                 if moment_watcher:

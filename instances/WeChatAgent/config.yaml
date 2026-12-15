@@ -4,6 +4,7 @@ agents_file: AGENTS.md
 prompts_file: prompts.yaml
 system_file: ""
 speech_check: true
+dashboard_port: 18088
 aliases:
   - 晓晓
   - 崔晓晓
