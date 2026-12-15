@@ -202,7 +202,7 @@ world_events:
     6. 只输出合法 JSON：{{"category": "work|cat|life|family|friend|city|housing", "summary": "...", "start_arc": false, "arc_title": "", "major_type": ""}}，不要 Markdown 代码块。
 
 real_world_signals:
-  header: "今日现实世界顺眼看到的轻松热议（仅当聊到相关话题或自己有感时才顺口提一句，绝不硬插播报新闻）："
+  header: "今天刷手机顺眼看到的现实热议（看到戳中兴趣、工作或八卦欲的话题，可以顺手调 web_search 搜两眼详情，然后带着你自己的真实看法或吐槽跟熟人聊一句，或发条有态度的朋友圈）："
   skip_keywords:
     - 习近平
     - 特朗普
