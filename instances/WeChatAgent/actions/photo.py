@@ -433,7 +433,7 @@ class TakePhotoAction:
         prompt, subject, refs, is_dark = self.build_prompt_and_refs(scene, pose_override=pose_override)
         last_b64: str | None = None
         last_caption = scene
-        for attempt in range(2):
+        for attempt in range(3):
             res = await self.provider.generate(prompt=prompt, ref_images=refs, width=768, height=1024, subject=subject)
             if not res or not res.get("jpeg_b64"):
                 continue
@@ -450,8 +450,8 @@ class TakePhotoAction:
                     cat_extra=cat_guard if subject in ("cat", "selfie_with_cat") else "",
                 )
                 ans = await llm.vision_inspect(jb64, check_prompt, max_tokens=500)
-                if ans.upper().startswith("RETRY") and attempt == 0:
-                    logger.info("Vision quality check requested retry (%s), regenerating once...", ans[:80])
+                if ans.upper().startswith("RETRY") and attempt < 2:
+                    logger.info("Vision quality check requested retry #%d (%s), regenerating...", attempt + 1, ans[:80])
                     continue
                 if ans.upper().startswith("OK") and "|" in ans:
                     last_caption = ans.split("|", 1)[1].strip()[:90]
