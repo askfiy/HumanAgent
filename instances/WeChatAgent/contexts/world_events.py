@@ -1,12 +1,16 @@
-"""Pluggable World Events Context — Dual-Track Director with Multi-Day Story Arcs & Real-World Signals.
+"""Pluggable Open-World Events Context — Per-Day Storage, 1h/15m Cadence, Multi-Day Story Arcs & Major Cooldowns.
 
 Features:
-1. Structured `in_scene` gating: reads authoritative `mem.is_in_active_scene()` (set by `update_now`)
-   so reminiscing/planning ("昨晚脱口秀", "下周末吃火锅") NEVER false-triggers `scene` mode.
-2. Multi-Day Story Arcs (`active_arcs` in `world_events.json`): 2~4 day organic mini-storylines
-   (e.g., buying a cat tree -> missing screw -> assembly -> cat sleeps in the cardboard box).
-3. Real-World Resonance: lightly feeds today's `RealWorldSignalsContext` into daily event generation.
-All prompts live cleanly in `prompts.yaml` (hot-reloaded).
+1. Per-Day Storage: saves each day's timeline cleanly in `data/world_events/YYYY/MM/DD.json`,
+   plus cross-day state (`active_arcs`, `completed_arcs`, `major_cooldowns`, timers) in `state.json`
+   (auto-migrates legacy `data/world_events.json` cleanly).
+2. Reliable Cadence via `tick_background(env)` (called by LifeScheduler; 0 LLM cost while sleeping):
+   - Regular awake life (`daily` / `arc_advance`): triggers every ~1 hour (08:15~23:30).
+   - High-frequency live activity (`in_scene=True`): triggers every ~15 minutes until `in_scene=False` or sleep.
+3. Structured `in_scene` gating: reads authoritative `mem.is_in_active_scene()` (set by `update_now`),
+   eliminating false triggers from casual chat mentions.
+4. Multi-Day Story Arcs + Long-Cooldown Major Life Events (`housing`, `family_visit`, `friend_visit`,
+   `job_change`, `health` — 21-day cooldown each) driven organically by LLM + full persona backstory.
 """
 from __future__ import annotations
 
@@ -16,7 +20,7 @@ import logging
 import random
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -26,29 +30,51 @@ from core.prompts import PromptStore
 
 logger = logging.getLogger("wechat_agent.context.world_events")
 
+MAJOR_EVENT_LABELS: dict[str, str] = {
+    "housing": "租房/续约/看房换房",
+    "family_visit": "妈妈或家人来杭州探望",
+    "friend_visit": "外地老友/大学同学来访或聚会",
+    "job_change": "跳槽/面试/岗位大变动",
+    "health": "明显生病/看医生/体检",
+}
+
 
 class WorldEventsContext:
-    """ContextProtocol plugin injecting daily events, multi-day Story Arcs, and live scene beats."""
+    """ContextProtocol plugin simulating an open-world daily life with 1h regular & 15m scene cadence."""
 
     name = "world_events"
 
     def __init__(
         self,
         *,
-        store_path: Path,
+        store_dir: Path | None = None,
+        store_path: Path | None = None,  # Backwards-compatible alias (migrated automatically)
+        legacy_store_path: Path | None = None,
         prompts: PromptStore,
         clock_ctx: Any = None,
         weather_ctx: Any = None,
         signals_ctx: Any = None,
-        max_per_day: int = 4,
-        max_scene_per_day: int = 8,
-        max_active_arcs: int = 2,
-        min_gap_hours: float = 2.0,
-        max_gap_hours: float = 3.5,
-        scene_min_gap_min: float = 6.0,
-        scene_max_gap_min: float = 12.0,
+        max_per_day: int = 16,
+        max_scene_per_day: int = 24,
+        max_active_arcs: int = 3,
+        major_cooldown_days: int = 21,
+        daily_min_gap_min: float = 57.0,
+        daily_max_gap_min: float = 63.0,
+        scene_min_gap_min: float = 14.0,
+        scene_max_gap_min: float = 16.0,
     ) -> None:
-        self.store_path = Path(store_path)
+        if store_dir is not None:
+            self.store_dir = Path(store_dir)
+            self.legacy_path = Path(legacy_store_path) if legacy_store_path else None
+        elif store_path is not None:
+            sp = Path(store_path)
+            self.store_dir = sp.with_suffix("") if sp.suffix == ".json" else sp
+            self.legacy_path = sp if sp.suffix == ".json" else None
+        else:
+            self.store_dir = Path("world_events")
+            self.legacy_path = None
+
+        self.state_path = self.store_dir / "state.json"
         self.prompts = prompts
         self.clock_ctx = clock_ctx
         self.weather_ctx = weather_ctx
@@ -56,72 +82,165 @@ class WorldEventsContext:
         self.max_per_day = max_per_day
         self.max_scene_per_day = max_scene_per_day
         self.max_active_arcs = max_active_arcs
-        self.min_gap_hours = min_gap_hours
-        self.max_gap_hours = max_gap_hours
+        self.major_cooldown_days = major_cooldown_days
+        self.daily_min_gap_min = daily_min_gap_min
+        self.daily_max_gap_min = daily_max_gap_min
         self.scene_min_gap_min = scene_min_gap_min
         self.scene_max_gap_min = scene_max_gap_min
         self._lock = asyncio.Lock()
-        self._rolling_scene = False
-        self._state: dict[str, Any] = self._load_state()
+        self._bg_rolling = False
+        self._state: dict[str, Any] = self._load_or_migrate_state()
 
-    def _load_state(self) -> dict[str, Any]:
-        if self.store_path.exists():
+    # ── Per-Day Storage (YYYY/MM/DD.json) + Cross-Day state.json ──
+
+    def _day_file(self, date_str: str) -> Path:
+        parts = (date_str or today_str()).split("-")
+        if len(parts) == 3:
+            return self.store_dir / parts[0] / parts[1] / f"{parts[2]}.json"
+        return self.store_dir / f"{date_str}.json"
+
+    @staticmethod
+    def _atomic_write_json(path: Path, data: Any) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+    def _load_day_events(self, date_str: str) -> list[dict[str, Any]]:
+        fp = self._day_file(date_str)
+        if not fp.exists():
+            return []
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("events"), list):
+                return list(data["events"])
+        except Exception as e:
+            logger.warning("Failed to load %s: %r", fp, e)
+        return []
+
+    def _save_day_events(self, date_str: str, events: list[dict[str, Any]]) -> None:
+        self._atomic_write_json(self._day_file(date_str), {"date": date_str, "events": events})
+
+    def _append_day_event(self, evt: dict[str, Any]) -> None:
+        d = str(evt.get("date") or today_str())
+        evts = self._load_day_events(d)
+        evts.append(evt)
+        self._save_day_events(d, evts)
+
+    def _load_recent_events(self, days: int = 3, limit: int = 16) -> list[dict[str, Any]]:
+        dt = now_dt()
+        all_evts: list[dict[str, Any]] = []
+        for offset in range(days - 1, -1, -1):
+            ds = (dt - timedelta(days=offset)).strftime("%Y-%m-%d")
+            all_evts.extend(self._load_day_events(ds))
+        return all_evts[-limit:]
+
+    def _load_or_migrate_state(self) -> dict[str, Any]:
+        if self.state_path.exists():
             try:
-                data = json.loads(self.store_path.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and isinstance(data.get("events"), list):
-                    data.setdefault("next_scene_eligible_ts", 0.0)
+                data = json.loads(self.state_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
                     data.setdefault("active_arcs", [])
                     data.setdefault("completed_arcs", [])
+                    data.setdefault("major_cooldowns", {})
+                    data.setdefault("next_eligible_ts", 0.0)
+                    data.setdefault("next_scene_eligible_ts", 0.0)
                     return data
             except Exception as e:
-                logger.warning("Failed to load world_events.json: %r", e)
-        return {
-            "events": [],
+                logger.warning("Failed to load world_events/state.json: %r", e)
+
+        # Auto-migrate legacy single-file data/world_events.json cleanly into per-day files
+        state: dict[str, Any] = {
             "active_arcs": [],
             "completed_arcs": [],
+            "major_cooldowns": {},
             "next_eligible_ts": 0.0,
             "next_scene_eligible_ts": 0.0,
         }
+        if self.legacy_path and self.legacy_path.exists():
+            try:
+                old = json.loads(self.legacy_path.read_text(encoding="utf-8"))
+                if isinstance(old, dict):
+                    state["active_arcs"] = list(old.get("active_arcs") or [])
+                    state["completed_arcs"] = list(old.get("completed_arcs") or [])
+                    state["next_eligible_ts"] = float(old.get("next_eligible_ts") or 0.0)
+                    state["next_scene_eligible_ts"] = float(old.get("next_scene_eligible_ts") or 0.0)
+                    by_day: dict[str, list[dict[str, Any]]] = {}
+                    for e in (old.get("events") or []):
+                        if isinstance(e, dict) and e.get("date"):
+                            by_day.setdefault(str(e["date"]), []).append(e)
+                    for d, evts in by_day.items():
+                        if not self._day_file(d).exists():
+                            self._save_day_events(d, evts)
+                    self._atomic_write_json(self.state_path, state)
+                    logger.info("Migrated legacy world_events.json into %d per-day files under %s", len(by_day), self.store_dir)
+            except Exception as e:
+                logger.warning("Legacy world_events migration skipped: %r", e)
+        return state
 
     def _save_state(self) -> None:
-        self.store_path.parent.mkdir(parents=True, exist_ok=True)
-        self._state["events"] = list(self._state.get("events") or [])[-36:]
-        self._state["completed_arcs"] = list(self._state.get("completed_arcs") or [])[-12:]
-        tmp = self.store_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.store_path)
+        self._state["completed_arcs"] = list(self._state.get("completed_arcs") or [])[-16:]
+        self._atomic_write_json(self.state_path, self._state)
+
+    # ── Arcs, Major Cooldowns & Scene Detection ──
 
     def _prune_stale_arcs(self) -> None:
-        """Auto-archives any active arc idle for >6 days so storylines never linger forever."""
-        cur_d = now_dt().date()
+        arcs = list(self._state.get("active_arcs") or [])
+        if not arcs:
+            return
+        now_ts = time.time()
         kept: list[dict[str, Any]] = []
         changed = False
-        for arc in list(self._state.get("active_arcs") or []):
-            ld = str(arc.get("last_date") or arc.get("started_date") or "")
-            stale = False
-            try:
-                if ld and (cur_d - datetime.strptime(ld, "%Y-%m-%d").date()).days > 6:
-                    stale = True
-            except ValueError:
-                pass
-            if stale or arc.get("status") == "resolved":
-                arc["status"] = "resolved"
-                self._state.setdefault("completed_arcs", []).append(arc)
+        for a in arcs:
+            if not isinstance(a, dict):
+                changed = True
+                continue
+            last_ts = float(a.get("last_ts") or 0.0)
+            steps = a.get("steps") or []
+            if a.get("status") != "active" or len(steps) >= 5 or (last_ts > 0 and (now_ts - last_ts) > 7 * 86400.0):
+                a["status"] = "resolved"
+                self._state.setdefault("completed_arcs", []).append(a)
                 changed = True
             else:
-                kept.append(arc)
+                kept.append(a)
         if changed:
             self._state["active_arcs"] = kept
             self._save_state()
 
-    def _today_events(self, *, track: str | None = None) -> list[dict[str, Any]]:
-        td = today_str()
-        out = [e for e in (self._state.get("events") or []) if str(e.get("date") or "") == td]
+    def _today_events(self, track: str | None = None) -> list[dict[str, Any]]:
+        out = self._load_day_events(today_str())
         if track == "scene":
             return [e for e in out if e.get("track") == "scene" or e.get("category") == "scene"]
         if track == "daily":
             return [e for e in out if e.get("track") != "scene" and e.get("category") != "scene"]
         return out
+
+    def _major_cooldown_summary(self) -> str:
+        cd_map = self._state.get("major_cooldowns") or {}
+        today_d = now_dt().date()
+        avail, cooling = [], []
+        for key, label in MAJOR_EVENT_LABELS.items():
+            last_d_str = str(cd_map.get(key) or "").strip()
+            in_cd = False
+            rem = 0
+            if last_d_str:
+                try:
+                    delta = (today_d - datetime.strptime(last_d_str, "%Y-%m-%d").date()).days
+                    if delta < self.major_cooldown_days:
+                        in_cd = True
+                        rem = self.major_cooldown_days - delta
+                except ValueError:
+                    pass
+            if in_cd:
+                cooling.append(f"{label}({key}，冷却剩{rem}天)")
+            else:
+                avail.append(f"{label}({key})")
+        parts = []
+        if avail:
+            parts.append("可选极低频重大支线（仅在极其自然且想开跨天长线时偶发，平时绝不硬凑）：" + "、".join(avail))
+        if cooling:
+            parts.append("以下重大支线正处于长周期冷却中，本次严禁再触发：" + "、".join(cooling))
+        return "\n".join(parts) if parts else "（暂无重大支线限制）"
 
     def _recent_chat_snippet(self, mem: Any, chat_id: str = "") -> tuple[str, float]:
         if not mem or not hasattr(mem, "get_short_messages"):
@@ -151,15 +270,12 @@ class WorldEventsContext:
         ]
         return "\n".join(lines), age
 
-    def _is_active_scene(self, mem: Any, now_md: str, chat_age_sec: float) -> tuple[bool, str]:
-        """Authoritative scene detection via structured `in_scene` state from `update_now` (zero chat false positives)."""
+    def _is_active_scene(self, mem: Any, now_md: str) -> tuple[bool, str]:
+        """Authoritative scene detection via structured `in_scene` state from `update_now`."""
         if any(k in (now_md or "") for k in ("睡觉", "入睡", "已睡", "睡着", "关了灯")):
             return False, ""
-        if chat_age_sec > 2700.0:
-            return False, ""
         if mem and hasattr(mem, "is_in_active_scene"):
-            in_sc, sc_name = mem.is_in_active_scene()
-            return in_sc, sc_name
+            return mem.is_in_active_scene()
         return False, ""
 
     def _pick_advanceable_arc(self) -> dict[str, Any] | None:
@@ -171,8 +287,8 @@ class WorldEventsContext:
             if arc.get("status") != "active":
                 continue
             last_ts = float(arc.get("last_ts") or 0.0)
-            # Advance across days OR after >=4.5 hours within the same day
-            if str(arc.get("last_date") or "") != td or (now_ts - last_ts) >= 4.5 * 3600.0:
+            # Advance across days OR after >=3.5 hours within the same day
+            if str(arc.get("last_date") or "") != td or (now_ts - last_ts) >= 3.5 * 3600.0:
                 candidates.append(arc)
         return random.choice(candidates) if candidates else None
 
@@ -183,39 +299,23 @@ class WorldEventsContext:
             return False
         if any(k in (now_md or "") for k in ("睡觉", "入睡", "已睡", "睡着", "关了灯")):
             return False
-        today_daily = self._today_events(track="daily")
-        if len(today_daily) >= self.max_per_day:
+        if len(self._today_events(track="daily")) >= self.max_per_day:
             return False
-        now_ts = time.time()
-        if now_ts < float(self._state.get("next_eligible_ts") or 0.0):
-            return False
-        prob = 0.85 if (len(today_daily) == 0 and dt.hour >= 11) else 0.50
-        if random.random() > prob:
-            self._state["next_eligible_ts"] = now_ts + random.uniform(35, 65) * 60
-            self._save_state()
-            return False
-        return True
+        return time.time() >= float(self._state.get("next_eligible_ts") or 0.0)
 
-    def _should_roll_scene(self, mem: Any, now_md: str, chat_age_sec: float, *, from_idle: bool) -> bool:
+    def _should_roll_scene(self, mem: Any, now_md: str) -> bool:
         dt = now_dt()
         hm = dt.hour * 60 + dt.minute
         if hm >= 23 * 60 + 45 or hm < 7 * 60 + 30:
             return False
-        in_sc, _ = self._is_active_scene(mem, now_md, chat_age_sec)
+        in_sc, _ = self._is_active_scene(mem, now_md)
         if not in_sc:
             return False
-        today_scene = self._today_events(track="scene")
-        if len(today_scene) >= self.max_scene_per_day:
+        if len(self._today_events(track="scene")) >= self.max_scene_per_day:
             return False
-        now_ts = time.time()
-        if now_ts < float(self._state.get("next_scene_eligible_ts") or 0.0):
-            return False
-        prob = 0.88 if from_idle else 0.58
-        if random.random() > prob:
-            self._state["next_scene_eligible_ts"] = now_ts + random.uniform(2.5, 4.5) * 60
-            self._save_state()
-            return False
-        return True
+        return time.time() >= float(self._state.get("next_scene_eligible_ts") or 0.0)
+
+    # ── Core LLM Event Roll ──
 
     async def roll_event_now(
         self,
@@ -234,17 +334,16 @@ class WorldEventsContext:
             self._prune_stale_arcs()
             now_md = mem.read_now() if hasattr(mem, "read_now") else ""
             today_sum = mem.read_today_summary() if hasattr(mem, "read_today_summary") else ""
-            recent_chat, chat_age = self._recent_chat_snippet(mem, str(env.get("chat_id") or ""))
-            from_idle = env.get("scope") == "idle"
+            recent_chat, _ = self._recent_chat_snippet(mem, str(env.get("chat_id") or ""))
             target_arc: dict[str, Any] | None = None
 
             chosen_mode = mode
             if chosen_mode == "auto":
-                if self._should_roll_scene(mem, now_md, chat_age, from_idle=from_idle):
+                if self._should_roll_scene(mem, now_md):
                     chosen_mode = "scene"
                 elif self._should_roll_daily(now_md):
                     cand_arc = self._pick_advanceable_arc()
-                    if cand_arc and random.random() < 0.55:
+                    if cand_arc and random.random() < 0.40:
                         chosen_mode = "arc_advance"
                         target_arc = cand_arc
                     else:
@@ -258,7 +357,7 @@ class WorldEventsContext:
                         return None
                     chosen_mode = "daily"
             elif not force:
-                if chosen_mode == "scene" and not self._should_roll_scene(mem, now_md, chat_age, from_idle=from_idle):
+                if chosen_mode == "scene" and not self._should_roll_scene(mem, now_md):
                     return None
                 if chosen_mode == "daily" and not self._should_roll_daily(now_md):
                     return None
@@ -267,9 +366,10 @@ class WorldEventsContext:
             weather_line = await self.weather_ctx.get_text(env) if self.weather_ctx else ""
             signals_items = await self.signals_ctx.get_items() if self.signals_ctx and hasattr(self.signals_ctx, "get_items") else []
             signals_line = "；".join(signals_items) if signals_items else "（暂无）"
-            bg_snip = (engine.read_background() if engine and hasattr(engine, "read_background") else "")[:320]
+            # Feed full rich persona backstory (city, college, rent, noise, old friends, hobbies) to the director!
+            bg_snip = (engine.read_background() if engine and hasattr(engine, "read_background") else "")[:1800]
 
-            recent_evts = list(self._state.get("events") or [])[-10:]
+            recent_evts = self._load_recent_events(days=3, limit=14)
             recent_lines = (
                 "\n".join(f"- [{e.get('date')} {e.get('time')}] ({e.get('category', 'life')}) {e.get('summary')}" for e in recent_evts)
                 if recent_evts
@@ -283,7 +383,7 @@ class WorldEventsContext:
             )
 
             if chosen_mode == "scene":
-                _, sc_name = self._is_active_scene(mem, now_md, chat_age)
+                _, sc_name = self._is_active_scene(mem, now_md)
                 prompt = self.prompts.render(
                     "world_events.scene_prompt",
                     bg_snip=bg_snip,
@@ -317,8 +417,9 @@ class WorldEventsContext:
                     now_md=now_md,
                     signals_line=signals_line,
                     arcs_summary=arcs_summary,
+                    major_status=self._major_cooldown_summary(),
                     recent_lines=recent_lines,
-                    can_start_arc="可以" if can_start_arc else "当前已有两条进行中的支线，本次请设 start_arc=false",
+                    can_start_arc="可以" if can_start_arc else f"当前已有 {len(active_arcs)} 条进行中的支线，本次请设 start_arc=false",
                 )
 
             raw = ""
@@ -337,8 +438,8 @@ class WorldEventsContext:
                     kwargs: dict[str, Any] = {
                         "model": m_name,
                         "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.85,
-                        "top_p": 0.88,
+                        "temperature": 0.88,
+                        "top_p": 0.90,
                         "max_tokens": 2048,
                     }
                     if extra:
@@ -380,11 +481,16 @@ class WorldEventsContext:
                 "ts": now_ts,
                 "track": chosen_mode,
                 "category": category,
-                "summary": summary[:120],
+                "summary": summary[:130],
             }
 
+            major_type = str(obj.get("major_type") or "").strip().lower()
+            if major_type in MAJOR_EVENT_LABELS:
+                evt["major_type"] = major_type
+                self._state.setdefault("major_cooldowns", {})[major_type] = td
+
             if chosen_mode == "arc_advance" and target_arc is not None:
-                step_line = f"[{dt.strftime('%m-%d')} {hm}] {summary[:120]}"
+                step_line = f"[{dt.strftime('%m-%d')} {hm}] {summary[:130]}"
                 target_arc.setdefault("steps", []).append(step_line)
                 target_arc["last_date"] = td
                 target_arc["last_ts"] = now_ts
@@ -395,7 +501,7 @@ class WorldEventsContext:
                     self._state.setdefault("completed_arcs", []).append(target_arc)
                 evt["arc_id"] = target_arc.get("id")
                 evt["arc_title"] = target_arc.get("title")
-                logger.info("[WorldEvent][arc:%s status=%s] %s", target_arc.get("title"), target_arc.get("status"), summary)
+                logger.info("[WorldEvent][%s arc:%s status=%s] %s", td, target_arc.get("title"), target_arc.get("status"), summary)
             elif chosen_mode == "daily":
                 if bool(obj.get("start_arc")) and len(active_arcs) < self.max_active_arcs:
                     arc_title = clean_speech(str(obj.get("arc_title") or summary[:16]))[:24]
@@ -404,74 +510,92 @@ class WorldEventsContext:
                         "id": arc_id,
                         "title": arc_title,
                         "category": category,
+                        "major_type": major_type if major_type in MAJOR_EVENT_LABELS else "",
                         "started_date": td,
                         "last_date": td,
                         "last_ts": now_ts,
-                        "steps": [f"[{dt.strftime('%m-%d')} {hm}] {summary[:120]}"],
+                        "steps": [f"[{dt.strftime('%m-%d')} {hm}] {summary[:130]}"],
                         "status": "active",
                     }
                     self._state.setdefault("active_arcs", []).append(new_arc)
                     evt["arc_id"] = arc_id
                     evt["arc_title"] = arc_title
-                    logger.info("[WorldEvent][new_arc:%s] %s", arc_title, summary)
+                    logger.info("[WorldEvent][%s new_arc:%s] %s", td, arc_title, summary)
                 else:
-                    logger.info("[WorldEvent][daily/%s] %s", category, summary)
+                    logger.info("[WorldEvent][%s daily/%s] %s", td, category, summary)
+            else:
+                logger.info("[WorldEvent][%s scene] %s", td, summary)
 
-            self._state.setdefault("events", []).append(evt)
+            self._append_day_event(evt)
             if chosen_mode == "scene":
                 gap_sec = random.uniform(self.scene_min_gap_min, self.scene_max_gap_min) * 60.0
                 self._state["next_scene_eligible_ts"] = now_ts + gap_sec
-                logger.info("[WorldEvent][scene] %s (next scene eligible in %.1fm)", summary, gap_sec / 60.0)
             else:
-                gap_sec = random.uniform(self.min_gap_hours, self.max_gap_hours) * 3600.0
+                gap_sec = random.uniform(self.daily_min_gap_min, self.daily_max_gap_min) * 60.0
                 self._state["next_eligible_ts"] = now_ts + gap_sec
             self._save_state()
 
             if hasattr(mem, "append_raw_note"):
-                await mem.append_raw_note("world_event", f"({category}) {summary}", extra={"category": category, "track": chosen_mode})
+                await mem.append_raw_note(
+                    "world_event",
+                    f"({category}) {summary}",
+                    extra={"category": category, "track": chosen_mode, **({"major_type": major_type} if major_type in MAJOR_EVENT_LABELS else {})},
+                )
 
             return evt
 
-    async def _bg_roll_scene(self, env: dict[str, Any]) -> None:
-        if self._rolling_scene:
+    async def tick_background(self, env: dict[str, Any]) -> None:
+        """Called every 30s by LifeScheduler: enforces exact 1h regular & 15m scene cadence without waiting for chat."""
+        if self._bg_rolling:
             return
-        self._rolling_scene = True
+        mem = env.get("memory")
+        if not mem:
+            return
+        now_md = mem.read_now() if hasattr(mem, "read_now") else ""
+        if not (self._should_roll_scene(mem, now_md) or self._should_roll_daily(now_md)):
+            return
+        self._bg_rolling = True
         try:
-            await self.roll_event_now(env, force=False, mode="scene")
+            await self.roll_event_now(env, force=False, mode="auto")
         except Exception as e:
-            logger.debug("Background scene roll skipped: %r", e)
+            logger.debug("Background world event tick skipped: %r", e)
         finally:
-            self._rolling_scene = False
+            self._bg_rolling = False
 
     async def get_text(self, env: dict[str, Any]) -> str:
         scope = env.get("scope")
+        mem = env.get("memory")
+        now_md = mem.read_now() if mem and hasattr(mem, "read_now") else ""
+
         if scope == "idle":
             await self.roll_event_now(env, force=False, mode="auto")
-        elif scope == "chat" and not self._rolling_scene:
-            mem = env.get("memory")
-            if mem and hasattr(mem, "is_in_active_scene") and mem.is_in_active_scene()[0]:
-                if time.time() >= float(self._state.get("next_scene_eligible_ts") or 0.0):
-                    asyncio.create_task(self._bg_roll_scene(dict(env)))
+        elif scope == "chat" and not self._bg_rolling and self._should_roll_scene(mem, now_md):
+            # Trigger non-blocking background scene beat during live high-frequency activity
+            asyncio.create_task(self.tick_background(dict(env)))
 
         self._prune_stale_arcs()
-        blocks: list[str] = []
-
         today_evts = self._today_events()
+        active_arcs = list(self._state.get("active_arcs") or [])
+        if not today_evts and not active_arcs:
+            return ""
+
+        now_ts = time.time()
+        sections: list[str] = []
         if today_evts:
-            now_ts = time.time()
-            lines = [self.prompts.render("world_events.header")]
-            for e in today_evts[-5:]:
-                age = now_ts - float(e.get("ts") or 0.0)
-                tag = "【刚发生】" if age <= 18 * 60 else ""
-                lines.append(f"- [{e.get('time', '')}]{tag}{e.get('summary', '')}")
-            blocks.append("\n".join(lines))
+            lines = []
+            # Inject up to last 6 events from today so context stays rich yet concise
+            for e in today_evts[-6:]:
+                age_min = (now_ts - float(e.get("ts") or 0.0)) / 60.0
+                fresh_tag = "【刚发生】" if age_min <= 25 else ""
+                lines.append(f"- [{e.get('time', '')}]{fresh_tag}{e.get('summary', '')}")
+            sections.append(self.prompts.render("world_events.header") + "\n" + "\n".join(lines))
 
-        active_arcs = [a for a in (self._state.get("active_arcs") or []) if a.get("status") == "active"]
         if active_arcs:
-            arc_lines = [self.prompts.render("world_events.arcs_header")]
+            arc_lines = []
             for a in active_arcs[: self.max_active_arcs]:
-                latest = (a.get("steps") or [""])[-1]
+                steps = a.get("steps") or []
+                latest = steps[-1] if steps else ""
                 arc_lines.append(f"- 「{a.get('title', '')}」最新进展：{latest}")
-            blocks.append("\n".join(arc_lines))
+            sections.append(self.prompts.render("world_events.arcs_header") + "\n" + "\n".join(arc_lines))
 
-        return "\n\n".join(blocks)
+        return "\n\n".join(sections)

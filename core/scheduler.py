@@ -43,6 +43,20 @@ class LifeScheduler:
         dt = now_dt()
         now_ts = time.time()
 
+        # 0. Background world pulse for any Context plugin implementing tick_background(env)
+        bg_env = {
+            "scope": "background",
+            "engine": self.engine,
+            "memory": self.engine.mem,
+            "llm": self.engine.llm,
+        }
+        for ctx in self.engine.contexts:
+            if hasattr(ctx, "tick_background"):
+                try:
+                    await ctx.tick_background(bg_env)
+                except Exception as e:
+                    logger.debug("Context %s tick_background error: %r", getattr(ctx, "name", "?"), e)
+
         # 1. Daily Wiki & Timeline Compile once per night (after 23:35 for today, or yesterday if missed; 15m backoff on error)
         yest_str = (dt - timedelta(days=1)).strftime("%Y-%m-%d")
         if not self.engine.mem.is_date_compiled(yest_str) and now_ts >= self._compile_retry_after.get(yest_str, 0.0):

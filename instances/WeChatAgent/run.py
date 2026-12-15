@@ -119,7 +119,8 @@ def build_runtime(
     if "world_events" in enabled_ctx:
         engine.register_context(
             WorldEventsContext(
-                store_path=INSTANCE_DIR / "data" / "world_events.json",
+                store_dir=INSTANCE_DIR / "data" / "world_events",
+                legacy_store_path=INSTANCE_DIR / "data" / "world_events.json",
                 prompts=prompts,
                 clock_ctx=clock_ctx,
                 weather_ctx=weather_ctx,
