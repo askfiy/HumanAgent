@@ -67,6 +67,7 @@ class MemorySystem:
         self.root = Path(mem_root)
         self.raw_dir = self.root / "raw"
         self.timeline_dir = self.root / "timeline"
+        self.diary_dir = self.root / "diary"
         self.wiki_dir = self.root / "wiki"
         self.people_dir = self.wiki_dir / "people"
         self.groups_dir = self.wiki_dir / "groups"
@@ -88,7 +89,7 @@ class MemorySystem:
         self._hydrate_recent_short_windows()
 
     def _ensure_dirs(self) -> None:
-        for d in (self.root, self.raw_dir, self.timeline_dir, self.wiki_dir, self.people_dir, self.groups_dir):
+        for d in (self.root, self.raw_dir, self.timeline_dir, self.diary_dir, self.wiki_dir, self.people_dir, self.groups_dir):
             d.mkdir(parents=True, exist_ok=True)
 
     def ensure_initialized(self, *, initial_self_md: str = "", initial_global_md: str = "") -> None:
@@ -426,6 +427,32 @@ class MemorySystem:
             with self.inner_thoughts_path.open("a", encoding="utf-8") as f:
                 f.write(line)
 
+    def diary_path(self, date_str: str) -> Path:
+        parts = (date_str or today_str()).split("-")
+        if len(parts) == 3:
+            return self.diary_dir / parts[0] / parts[1] / f"{parts[2]}.md"
+        return self.diary_dir / f"{date_str}.md"
+
+    def save_diary(self, date_str: str, content: str) -> Path:
+        p = self.diary_path(date_str)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text((content or "").strip() + "\n", encoding="utf-8")
+        return p
+
+    def list_diaries(self, limit: int = 30) -> list[dict[str, str]]:
+        if not self.diary_dir.exists():
+            return []
+        files = sorted(self.diary_dir.rglob("*.md"), reverse=True)
+        out: list[dict[str, str]] = []
+        for f in files[:limit]:
+            try:
+                rel = str(f.relative_to(self.diary_dir)).replace("\\", "/")
+                ds = rel.replace(".md", "").replace("/", "-")
+                out.append({"date": ds, "content": f.read_text(encoding="utf-8", errors="replace").strip()})
+            except Exception:
+                continue
+        return out
+
     def get_recent_inner_thoughts(self, limit: int = 25) -> list[dict[str, Any]]:
         if not self.inner_thoughts_path.exists():
             return []
@@ -664,19 +691,102 @@ class MemorySystem:
             txt = re.sub(r"\s+", " ", str(rec.get("text") or "")).strip()
             if not txt:
                 continue
-            if et == "chat":
+            if et in ("chat", "message"):
                 cname = str(rec.get("chat_name") or rec.get("chat_id") or "")[:12]
-                sname = str(rec.get("sender_name") or "对方")
-                tag = f"群:{cname}" if rec.get("is_group") else cname
-                lines.append(f"[{t}][{tag}] {sname}: {txt[:130]}")
+                sname = str(rec.get("sender_name") or ("我" if rec.get("role") == "assistant" else "对方"))
+                tag = f"群:{cname}" if rec.get("is_group") else f"私聊:{cname}"
+                lines.append(f"[{t}][{tag}] {sname}: {txt[:160]}")
             else:
-                lines.append(f"[{t}][{et}] {txt[:140]}")
+                lines.append(f"[{t}][{et}] {txt[:160]}")
         joined = "\n".join(lines)
         if len(joined) <= max_chars:
             return joined
         # Preserve head + tail proportionally so both morning and evening stay intact
         half = max_chars // 2 - 40
         return joined[:half] + "\n...（中间常规闲聊略）...\n" + joined[-half:]
+
+    def format_full_day_json_review(self, date_str: str, *, max_chars: int = 48000) -> str:
+        """Loads the COMPLETE day's JSON records (raw JSONL + daily world_events JSON + inner_thoughts JSONL)."""
+        try:
+            dt = datetime.strptime(date_str, "%Y-%m-%d")
+        except ValueError:
+            return ""
+        y, m, d = dt.strftime("%Y"), dt.strftime("%m"), dt.strftime("%d")
+        sections: list[str] = []
+
+        # 1. Full raw/YYYY/MM/DD.jsonl (every non-moments_read JSON entry in chronological order)
+        raw_p = self.raw_dir / y / m / f"{d}.jsonl"
+        raw_lines: list[str] = []
+        if raw_p.exists():
+            for raw_ln in raw_p.read_text(encoding="utf-8", errors="replace").splitlines():
+                raw_ln = raw_ln.strip()
+                if not raw_ln:
+                    continue
+                try:
+                    rec = json.loads(raw_ln)
+                except Exception:
+                    continue
+                if rec.get("event_type") == "moments_read":
+                    continue
+                t = str(rec.get("time") or "")[:5]
+                et = str(rec.get("event_type") or "")
+                txt = re.sub(r"\s+", " ", str(rec.get("text") or "")).strip()
+                if not txt:
+                    continue
+                if et in ("chat", "message"):
+                    cname = str(rec.get("chat_name") or rec.get("chat_id") or "")
+                    who = "我" if rec.get("role") == "assistant" else str(rec.get("sender_name") or "对方")
+                    scope = f"群:{cname}" if rec.get("is_group") else f"私聊:{cname}"
+                    raw_lines.append(f"[{t}][{scope}] {who}: {txt}")
+                else:
+                    raw_lines.append(f"[{t}][{et}] {txt}")
+        if raw_lines:
+            sections.append(f"### 1. 全天完整原始消息与生活记录（raw/{y}/{m}/{d}.jsonl，共 {len(raw_lines)} 条）\n" + "\n".join(raw_lines))
+
+        # 2. Daily world_events/YYYY/MM/DD.json (if present)
+        we_p = self.root.parent / "world_events" / y / m / f"{d}.json"
+        if we_p.exists():
+            try:
+                we_data = json.loads(we_p.read_text(encoding="utf-8", errors="replace"))
+                ev_lines: list[str] = []
+                for ev in (we_data.get("events") or []):
+                    if isinstance(ev, dict) and ev.get("text"):
+                        ev_lines.append(f"- [{ev.get('time', '')}] ({ev.get('kind', 'daily')}) {ev.get('text', '')}")
+                if ev_lines:
+                    sections.append(f"### 2. 当天发生的现实小插曲（world_events/{y}/{m}/{d}.json）\n" + "\n".join(ev_lines))
+            except Exception:
+                pass
+
+        # 3. Same-day real-time inner monologues from inner_thoughts.jsonl (if present)
+        if self.inner_thoughts_path.exists():
+            it_lines: list[str] = []
+            try:
+                for ln in self.inner_thoughts_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    rec = json.loads(ln)
+                    if isinstance(rec, dict) and str(rec.get("date") or "") == date_str:
+                        t = str(rec.get("time") or "")[:5]
+                        sp = str(rec.get("speaker_name") or "")
+                        mood = str(rec.get("mood") or "")
+                        warmth = rec.get("warmth", "")
+                        th = str(rec.get("thought") or "").strip()
+                        if th:
+                            it_lines.append(f"- [{t}] (对{sp} · {mood} · 温度{warmth}/100) {th}")
+            except Exception:
+                pass
+            if it_lines:
+                sections.append("### 3. 当天聊天时的实时内心独白（inner_thoughts.jsonl）\n" + "\n".join(it_lines))
+
+        if not sections:
+            return ""
+        joined = "\n\n".join(sections)
+        if len(joined) <= max_chars:
+            return joined
+        head = int(max_chars * 0.42)
+        tail = max_chars - head - 60
+        return joined[:head] + "\n...（当天记录极长，中间极少量常规寒暄略）...\n" + joined[-tail:]
 
     async def mark_date_compiled(self, date_str: str) -> None:
         self._meta.setdefault("daily_stats", {}).setdefault(date_str, {})["compiled"] = True

@@ -8,7 +8,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from agents import Agent, FunctionTool, ModelSettings, Runner
@@ -21,10 +23,17 @@ logger = logging.getLogger("human_agent.compiler")
 
 
 class WikiCompiler:
-    def __init__(self, mem: MemorySystem, llm: LLMRuntime, prompts: PromptStore | None = None) -> None:
+    def __init__(
+        self,
+        mem: MemorySystem,
+        llm: LLMRuntime,
+        prompts: PromptStore | None = None,
+        agents_path: Path | None = None,
+    ) -> None:
         self.mem = mem
         self.llm = llm
         self.prompts = prompts or PromptStore(CORE_PROMPTS_PATH)
+        self.agents_path = Path(agents_path) if agents_path else (self.mem.root.parent.parent / "AGENTS.md")
         self._lock = asyncio.Lock()
 
     def _build_file_tools(self) -> list[FunctionTool]:
@@ -158,8 +167,74 @@ class WikiCompiler:
             if out is not None:
                 await self.mem.mark_date_compiled(ds)
                 logger.info("[DailyCompile] %s done: %s", ds, out[:120])
+                # Follow up with an intimate first-person bedtime diary reviewing the full day's JSON files
+                await self._write_diary_unlocked(ds)
                 return True
             return False
+
+    async def write_daily_diary(self, date_str: str | None = None, *, force: bool = False) -> str:
+        """Generates a personal first-person bedtime diary entry after reviewing the full day's JSON files."""
+        ds = date_str or today_str()
+        async with self._lock:
+            return await self._write_diary_unlocked(ds, force=force)
+
+    async def _write_diary_unlocked(self, ds: str, *, force: bool = False) -> str:
+        dp = self.mem.diary_path(ds)
+        if dp.exists() and not force:
+            return dp.read_text(encoding="utf-8", errors="replace").strip()
+        try:
+            datetime.strptime(ds, "%Y-%m-%d")
+        except ValueError:
+            return ""
+
+        full_day_json = self.mem.format_full_day_json_review(ds, max_chars=48000)
+        if not full_day_json:
+            return ""
+
+        persona_context = "（普通26岁上班族女生）"
+        if self.agents_path.exists():
+            try:
+                persona_context = self.agents_path.read_text(encoding="utf-8", errors="replace").strip()[:1200]
+            except Exception:
+                pass
+
+        people_snips: list[str] = []
+        if ds == today_str() and self.mem.people_dir.exists():
+            for pf in sorted(self.mem.people_dir.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)[:4]:
+                people_snips.append(pf.read_text(encoding="utf-8", errors="replace")[:350])
+        people_context = "\n---\n".join(people_snips) if people_snips else "（仅依据当天完整原始记录回顾，不引入其他日期信息）"
+
+        prompt = self.prompts.render(
+            "compiler.write_diary",
+            ds=ds,
+            persona_context=persona_context,
+            full_day_json=full_day_json,
+            people_context=people_context,
+        )
+        models: list[str] = []
+        for m in (self.llm.compiler_model_name, self.llm.model_name, self.llm.fallback_model_name):
+            if m and m not in models:
+                models.append(m)
+        for m_name in models:
+            try:
+                resp = await asyncio.wait_for(
+                    self.llm.client.chat.completions.create(
+                        model=m_name,
+                        messages=[{"role": "user", "content": prompt}],
+                        temperature=0.82,
+                        max_tokens=3072,
+                    ),
+                    timeout=75.0,
+                )
+                txt = str((resp.choices[0].message.content or "") if resp.choices else "").strip()
+                txt = re.sub(r"^```(?:markdown|md)?\s*|\s*```$", "", txt, flags=re.I).strip()
+                if txt and len(txt) >= 60:
+                    self.mem.save_diary(ds, txt)
+                    logger.info("[Diary] %s written (%d chars, model=%s)", ds, len(txt), m_name)
+                    return txt
+            except Exception as e:
+                logger.warning("[Diary] %s (model=%s) failed: %r", ds, m_name, e)
+        return ""
 
     async def lint_wiki(self) -> None:
         """Periodic LLM Wiki hygiene check: resolve contradictions, archive finished items, tidy links."""

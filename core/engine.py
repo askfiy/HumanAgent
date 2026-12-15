@@ -81,7 +81,7 @@ class HumanAgentEngine:
         self.prompts = PromptStore(CORE_PROMPTS_PATH, prompts_path)
         self.mem = memory
         self.llm = llm
-        self.compiler = WikiCompiler(memory, llm, prompts=self.prompts)
+        self.compiler = WikiCompiler(memory, llm, prompts=self.prompts, agents_path=self.agents_path)
         self.self_display_name = self_display_name
         self.bot_aliases = [a for a in (bot_aliases or []) if a]
         self.speech_check = bool(speech_check)

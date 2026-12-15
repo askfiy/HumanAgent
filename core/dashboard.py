@@ -97,8 +97,17 @@ _HTML_PAGE = r"""<!doctype html>
       <div class="scroll"><pre class="md" id="person-md">暂无人物档案</pre></div>
     </section>
     <section class="card ratio-4">
-      <h2>此刻状态 & 今日前情</h2>
-      <div class="scroll">
+      <h2>
+        <span style="display:flex;gap:6px;align-items:center;">
+          <button class="tab active" id="tab-diary" onclick="switchMid('diary')">睡前私密日记</button>
+          <button class="tab" id="tab-now" onclick="switchMid('now')">此刻 & 前情</button>
+        </span>
+        <span id="diary-dates" style="display:flex;gap:4px;align-items:center;"></span>
+      </h2>
+      <div class="scroll" id="mid-diary">
+        <pre class="md" id="diary-md" style="line-height:1.75;color:#2c2925;">今晚 23:35 自动写下第一篇睡前日记...</pre>
+      </div>
+      <div class="scroll" id="mid-now" style="display:none;">
         <div class="sub-label">now.md</div>
         <pre class="md" id="now-md">加载中...</pre>
         <hr class="divider" />
@@ -120,7 +129,18 @@ _HTML_PAGE = r"""<!doctype html>
 <script>
 let selectedPerson = null;
 let thoughtFilter = '__ALL__';
+let midMode = 'diary';
+let selectedDiary = null;
 function esc(s){return (s||'').replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));}
+function switchMid(m){
+  midMode = m;
+  document.getElementById('tab-diary').classList.toggle('active', m==='diary');
+  document.getElementById('tab-now').classList.toggle('active', m==='now');
+  document.getElementById('mid-diary').style.display = m==='diary' ? '' : 'none';
+  document.getElementById('mid-now').style.display = m==='now' ? '' : 'none';
+  document.getElementById('diary-dates').style.display = m==='diary' ? 'flex' : 'none';
+}
+function pickDiary(d){ selectedDiary = d; refresh(); }
 async function refresh(){
   try{
     const r = await fetch('/api/state', {cache:'no-store'});
@@ -172,6 +192,19 @@ async function refresh(){
     const activeP = (thoughtFilter !== '__ALL__' && people[thoughtFilter]) ? thoughtFilter : selectedPerson;
     document.getElementById('person-badge').textContent = activeP || '暂无';
     document.getElementById('person-md').textContent = (activeP && people[activeP]) ? people[activeP] : '暂无该好友档案';
+
+    const diaries = d.diaries || [];
+    if(diaries.length){
+      if(!selectedDiary || !diaries.some(x=>x.date===selectedDiary)) selectedDiary = diaries[0].date;
+      document.getElementById('diary-dates').innerHTML = diaries.slice(0,5).map(x=>
+        `<button class="tab ${x.date===selectedDiary?'active':''}" style="padding:2px 7px;font-size:11px;" onclick="pickDiary('${esc(x.date)}')">${esc(x.date.slice(5))}</button>`
+      ).join('');
+      const cur = diaries.find(x=>x.date===selectedDiary) || diaries[0];
+      document.getElementById('diary-md').textContent = cur.content || '';
+    } else {
+      document.getElementById('diary-dates').innerHTML = '';
+      document.getElementById('diary-md').textContent = '今晚 23:35 会自动写下第一篇睡前私密日记...';
+    }
 
     const arcs = d.active_arcs || [];
     document.getElementById('arcs-list').innerHTML = arcs.map(a=>
@@ -252,6 +285,7 @@ class MindDashboardServer:
             "now_md": self.mem.read_now(),
             "today_summary": self.mem.read_today_summary(),
             "inner_thoughts": self.mem.get_recent_inner_thoughts(limit=25),
+            "diaries": self.mem.list_diaries(limit=30),
             "people": people,
             "world_events": world_events,
             "active_arcs": active_arcs,
