@@ -71,6 +71,7 @@ _HTML_PAGE = r"""<!doctype html>
   <div class="col">
     <section class="card">
       <h2>实时内心独白（嘴上说的 vs 心里想的）<span class="badge" id="mood-badge">待更新</span></h2>
+      <div class="tabs" id="thought-tabs"></div>
       <div id="warmth-box"></div>
       <div id="thoughts-list"><div class="empty">聊一轮后这里会实时浮现她的第一人称心里话...</div></div>
     </section>
@@ -98,6 +99,7 @@ _HTML_PAGE = r"""<!doctype html>
 </main>
 <script>
 let selectedPerson = null;
+let thoughtFilter = '__ALL__';
 function esc(s){return (s||'').replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));}
 async function refresh(){
   try{
@@ -109,7 +111,20 @@ async function refresh(){
     document.getElementById('now-md').textContent = d.now_md || '暂无';
     document.getElementById('today-md').textContent = d.today_summary || '暂无';
 
-    const ths = (d.inner_thoughts || []).slice().reverse();
+    const people = d.people || {};
+    const allThs = (d.inner_thoughts || []).slice().reverse();
+    const nameSet = new Set(Object.keys(people));
+    allThs.forEach(t => { if (t.speaker_name) nameSet.add(t.speaker_name); });
+    const allNames = Array.from(nameSet);
+
+    if (thoughtFilter !== '__ALL__' && !nameSet.has(thoughtFilter)) thoughtFilter = '__ALL__';
+    document.getElementById('thought-tabs').innerHTML =
+      `<button class="tab ${thoughtFilter==='__ALL__'?'active':''}" onclick="pickFilter('__ALL__')">全部</button>` +
+      allNames.map(n =>
+        `<button class="tab ${n===thoughtFilter?'active':''}" onclick="pickFilter('${esc(n)}')">${esc(n)}</button>`
+      ).join('');
+
+    const ths = thoughtFilter === '__ALL__' ? allThs : allThs.filter(t => t.speaker_name === thoughtFilter);
     if(ths.length){
       const top = ths[0];
       document.getElementById('mood-badge').textContent = (top.mood || '平静') + ' · 温度 ' + (top.warmth ?? '-') + '/100';
@@ -118,19 +133,23 @@ async function refresh(){
       document.getElementById('thoughts-list').innerHTML = ths.slice(0,15).map(t=>`
         <div class="thought-item">
           <div class="thought-head">
-            <span><b>${esc(t.speaker_name)}</b> · ${esc(t.date)} ${esc(t.time)}</span>
+            <span><b style="cursor:pointer" onclick="pickFilter('${esc(t.speaker_name)}')">${esc(t.speaker_name)}</b> · ${esc(t.date)} ${esc(t.time)}</span>
             <span class="badge">${esc(t.mood || '平静')} · ${t.warmth ?? '-'}</span>
           </div>
           <div class="thought-os">「${esc(t.thought)}」</div>
           <div class="thought-ctx">TA说：${esc(t.user_said)}<br/>她回：${esc(t.bot_said)}</div>
         </div>`).join('');
+    } else {
+      document.getElementById('mood-badge').textContent = '暂无记录';
+      document.getElementById('warmth-box').innerHTML = '';
+      document.getElementById('thoughts-list').innerHTML =
+        `<div class="empty">${thoughtFilter==='__ALL__' ? '聊一轮后这里会实时浮现她的第一人称心里话...' : '暂时还没有关于「' + esc(thoughtFilter) + '」的实时内心独白'}</div>`;
     }
 
-    const people = d.people || {};
-    const names = Object.keys(people);
-    if(names.length){
-      if(!selectedPerson || !people[selectedPerson]) selectedPerson = names[0];
-      document.getElementById('people-tabs').innerHTML = names.map(n=>
+    const pNames = Object.keys(people);
+    if(pNames.length){
+      if(!selectedPerson || !people[selectedPerson]) selectedPerson = pNames[0];
+      document.getElementById('people-tabs').innerHTML = pNames.map(n=>
         `<button class="tab ${n===selectedPerson?'active':''}" onclick="pickPerson('${esc(n)}')">${esc(n)}</button>`
       ).join('');
       document.getElementById('person-md').textContent = people[selectedPerson] || '';
@@ -148,7 +167,8 @@ async function refresh(){
       : '<div class="empty">今日暂无世界事件</div>';
   }catch(e){}
 }
-function pickPerson(n){ selectedPerson = n; refresh(); }
+function pickFilter(n){ thoughtFilter = n; if (n !== '__ALL__') selectedPerson = n; refresh(); }
+function pickPerson(n){ selectedPerson = n; thoughtFilter = n; refresh(); }
 refresh();
 setInterval(refresh, 4000);
 </script>
