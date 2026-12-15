@@ -141,6 +141,7 @@ def build_runtime(
         outfit_store=outfit_store,
         prompts=prompts,
     )
+    meme_action = SendMemeAction()
     action_pool = {
         "take_photo": photo_action,
         "pick_album_photo": PickAlbumPhotoAction(INSTANCE_DIR),
@@ -148,9 +149,9 @@ def build_runtime(
         "browse_moments": BrowseMomentsAction(),
         "post_moment": PostMomentAction(photo_action=photo_action),
         "interact_moment": InteractMomentAction(moments_ctx=moments_ctx),
-        "reach_out": ReachOutAction(photo_action=photo_action),
+        "reach_out": ReachOutAction(photo_action=photo_action, meme_action=meme_action),
         "add_friend": AddFriendAction(),
-        "send_meme": SendMemeAction(),
+        "send_meme": meme_action,
         "web_search": WebSearchAction(),
     }
     for name, act in action_pool.items():

@@ -62,7 +62,7 @@ async def _resolve_target(target: str, ch: Any, mem: Any) -> tuple[str, str, str
 
 class ReachOutAction:
     name = "reach_out"
-    description = "向另一个微信群或另一位好友真正发送消息（当你在私聊里答应去某个群回话、帮人传话，或想主动找好友/小群分享日常时调用；主动私聊熟人时很适合设 as_voice=true 发一条自然语音条，或附带 photo_scene 拍一张日常照）。"
+    description = "向另一个微信群或另一位好友真正发送消息（当你在私聊里答应去某个群回话、帮人传话，或想主动找好友/小群分享日常时调用；主动私聊熟人时很适合设 as_voice=true 发语音条、附带 photo_scene 拍生活照，或带 meme_keyword 甩张应景表情包）。"
     input_schema = {
         "type": "object",
         "properties": {
@@ -70,13 +70,15 @@ class ReachOutAction:
             "text": {"type": "string", "description": "要发的一句自然短话（如果 as_voice=true，写成 10~35 字平实自然的微信口语，不要台词腔）"},
             "as_voice": {"type": "boolean", "description": "是否发成微信语音条（私聊熟人主动找人聊天、懒得打字或带语气逗人时很适合设 true，默认 false）"},
             "photo_scene": {"type": "string", "description": "可选：附带现场拍一张照片的画面描述（留空则不发图）"},
+            "meme_keyword": {"type": "string", "description": "可选：附带发一张搞笑/可爱表情包的关键词（如 猫猫摸鱼 / 趴桌犯困 / 捂脸笑，留空则不发表情包）"},
         },
         "required": ["target", "text"],
     }
     scopes = ("chat", "idle")
 
-    def __init__(self, photo_action: Any = None) -> None:
+    def __init__(self, photo_action: Any = None, meme_action: Any = None) -> None:
         self.photo_action = photo_action
+        self.meme_action = meme_action
 
     def is_available(self) -> bool:
         return True
@@ -100,11 +102,16 @@ class ReachOutAction:
         txt = clean_speech(str(args.get("text") or ""))
         as_voice = bool(args.get("as_voice", False))
         photo_scene = str(args.get("photo_scene") or "").strip()
+        meme_kw = str(args.get("meme_keyword") or "").strip()
 
-        # Prepare photo FIRST so text & photo arrive back-to-back within 1s (never 18s late!)
+        # Prepare photo or meme FIRST so text & media arrive back-to-back within 1s
         jb64, caption = None, ""
         if photo_scene and self.photo_action:
             jb64, caption = await self.photo_action.generate_with_check(photo_scene, env.get("llm"))
+        elif meme_kw and self.meme_action and hasattr(self.meme_action, "fetch_meme_b64"):
+            jb64 = await self.meme_action.fetch_meme_b64(meme_kw)
+            if jb64:
+                caption = f"表情包:{meme_kw}"
 
         # Re-check concurrency after photo generation!
         if engine and env.get("chat_id") != send_id and engine.is_chat_busy(send_id, quiet_sec=180.0):
@@ -179,10 +186,13 @@ class AddFriendAction:
 
 class SendMemeAction:
     name = "send_meme"
-    description = "发一张应景的搞笑表情包（克制使用，偶尔点缀或对方要表情包时用）。"
+    description = (
+        "发一张应景的搞笑/可爱微信表情包（聊到好笑、无语、撒娇、摸鱼、斗图或对方刚发表情包时很适合顺手发一张增加活人感，"
+        "别连续每轮刷屏即可）。"
+    )
     input_schema = {
         "type": "object",
-        "properties": {"keyword": {"type": "string", "description": "表情包关键词，如 猫猫无语 / 熊猫头笑哭"}},
+        "properties": {"keyword": {"type": "string", "description": "表情包关键词，如 猫猫无语 / 委屈巴巴 / 偷笑 / 趴桌摸鱼 / 狗头保命"}},
         "required": ["keyword"],
     }
     scopes = ("chat",)
@@ -193,40 +203,54 @@ class SendMemeAction:
     def is_available(self) -> bool:
         return True
 
-    async def run(self, args: dict[str, Any], env: dict[str, Any]) -> ActionResult:
-        kw = str(args.get("keyword") or "搞笑猫猫").strip()
+    async def fetch_meme_b64(self, keyword: str) -> str | None:
+        kw = (keyword or "搞笑猫猫").strip()
         q = kw if "表情" in kw else f"{kw} 表情包"
-        url = f"https://cn.bing.com/images/search?q={urllib.parse.quote(q)}&form=HDRSC2"
+        url = f"https://image.so.com/j?q={urllib.parse.quote(q)}&sn=0&pn=15"
         try:
             async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers={"User-Agent": UA}) as c:
                 r = await c.get(url)
                 if r.status_code != 200:
-                    return ActionResult(ok=False, text="表情包加载失败")
-                raw_urls = [html.unescape(u) for u in re.findall(r"murl&quot;:&quot;(https?://[^&]+?)&quot;", r.text)]
-                for u in raw_urls[:10]:
-                    if u in self._recent_urls:
+                    return None
+                items = list((r.json() or {}).get("list") or [])
+                random.shuffle(items)
+                for item in items[:12]:
+                    if not isinstance(item, dict):
                         continue
-                    try:
-                        ir = await c.get(u, timeout=5.0)
-                        if ir.status_code != 200 or not (3000 < len(ir.content) < 2_500_000):
+                    # Prefer fast, reliable 360 CDN thumb first, then original img
+                    for key in ("thumb", "img"):
+                        u = str(item.get(key) or "").strip()
+                        if not u or u in self._recent_urls:
                             continue
-                        raw = ir.content
-                        if raw[:6] in (b"GIF87a", b"GIF89a") and len(raw) <= 700_000:
-                            b64 = base64.b64encode(raw).decode("ascii")
-                        else:
-                            im = Image.open(io.BytesIO(raw)).convert("RGB")
-                            im.thumbnail((420, 420))
-                            buf = io.BytesIO()
-                            im.save(buf, format="JPEG", quality=88)
-                            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-                        self._recent_urls = (self._recent_urls + [u])[-25:]
-                        return ActionResult(
-                            ok=True,
-                            text=f"已附带发出表情包（{kw}）",
-                            attachments=[Attachment(kind="image", data_b64=b64, caption=f"表情包:{kw}")],
-                        )
-                    except Exception:
-                        continue
+                        try:
+                            ir = await c.get(u, timeout=4.5)
+                            if ir.status_code != 200 or not (3000 < len(ir.content) < 2_500_000):
+                                continue
+                            raw = ir.content
+                            im = Image.open(io.BytesIO(raw))
+                            if im.format == "GIF" and getattr(im, "is_animated", False) and len(raw) <= 650_000:
+                                b64 = base64.b64encode(raw).decode("ascii")
+                            else:
+                                im = im.convert("RGB")
+                                im.thumbnail((420, 420))
+                                buf = io.BytesIO()
+                                im.save(buf, format="JPEG", quality=88)
+                                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                            self._recent_urls = (self._recent_urls + [u])[-30:]
+                            return b64
+                        except Exception:
+                            continue
         except Exception as e:
-            logger.debug("SendMeme failed: %r", e)
+            logger.debug("SendMeme fetch failed: %r", e)
+        return None
+
+    async def run(self, args: dict[str, Any], env: dict[str, Any]) -> ActionResult:
+        kw = str(args.get("keyword") or "搞笑猫猫").strip()
+        b64 = await self.fetch_meme_b64(kw)
+        if b64:
+            return ActionResult(
+                ok=True,
+                text=f"已附带发出表情包（{kw}）",
+                attachments=[Attachment(kind="image", data_b64=b64, caption=f"表情包:{kw}")],
+            )
         return ActionResult(ok=False, text="暂时没搜到合适的表情包")

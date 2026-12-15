@@ -556,7 +556,16 @@ class WorldEventsContext:
             return
         self._bg_rolling = True
         try:
-            await self.roll_event_now(env, force=False, mode="auto")
+            evt = await self.roll_event_now(env, force=False, mode="auto")
+            # When a fresh world event occurs while awake, gently pull next idle wake closer (1~3m)
+            # so she can organically decide whether to share it with a friend or post a Moment!
+            if evt and hasattr(mem, "get_next_wake_ts") and hasattr(mem, "save_meta"):
+                nw = float(mem.get_next_wake_ts() or 0.0)
+                soon = time.time() + random.uniform(75.0, 165.0)
+                if nw > soon + 120.0:
+                    mem._meta["next_wake_ts"] = soon
+                    await mem.save_meta()
+                    logger.info("Fresh world event pulled next idle wake to ~%s", time.strftime("%H:%M", time.localtime(soon)))
         except Exception as e:
             logger.debug("Background world event tick skipped: %r", e)
         finally:
