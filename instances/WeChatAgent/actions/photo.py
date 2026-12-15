@@ -32,7 +32,11 @@ def _detect_subject(query: str, entities: dict[str, Any] | None = None) -> str:
     cat_cfg = ent.get("cat") or {}
     self_kws = list(self_cfg.get("subject_keywords") or ["自拍", "本人", "我自己", "露脸", "对镜", "穿搭", "合照", "人像"]) + list(self_cfg.get("aliases") or [])
     cat_kws = list(cat_cfg.get("subject_keywords") or ["猫", "小猫", "猫咪", "宠物"])
-    is_selfie = any(str(k) in q for k in self_kws if k)
+    is_pure_non_person = bool(re.match(r"^(?:纯美食|纯风景|纯景|纯拍|静物)", q))
+    is_selfie = (not is_pure_non_person) and (
+        any(str(k) in q for k in self_kws if k)
+        or bool(re.search(r"看[向着]?镜头|对[着向]?镜头|直视镜头|女生|女孩|女子|姑娘|少女|人物|人像|半身|正脸|侧脸|露脸", q))
+    )
     is_cat = any(str(k) in q for k in cat_kws if k)
     if is_selfie and is_cat:
         return "selfie_with_cat"
