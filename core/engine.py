@@ -769,10 +769,19 @@ class HumanAgentEngine:
         """Background 0-latency first-person inner monologue recorder for transparent mind inspection."""
         try:
             pw = self.mem._find_person_wiki(speaker_name, speaker_id or chat_id) if hasattr(self.mem, "_find_person_wiki") else ""
+            pw_clean = re.sub(r"\n?##\s*心里好奇[^\n]*\n(?:(?!\n##\s).)*", "", pw, flags=re.S).strip() if pw else ""
+            recent_items = self.mem.get_recent_inner_thoughts(limit=12) if hasattr(self.mem, "get_recent_inner_thoughts") else []
+            peer_recent = [
+                f"- ({it.get('time', '')}) {str(it.get('thought', '')).strip()}"
+                for it in recent_items
+                if str(it.get("chat_id") or "") == str(chat_id) and str(it.get("thought") or "").strip()
+            ][-3:]
+            recent_thoughts_txt = "\n".join(peer_recent) if peer_recent else "（暂无）"
             prompt = self.prompts.render(
                 "chat.inner_thought",
                 speaker_name=speaker_name or "对方",
-                person_brief=(pw[:450] if pw else "（初识好友）"),
+                person_brief=(pw_clean[:420] if pw_clean else "（初识好友）"),
+                recent_thoughts=recent_thoughts_txt,
                 user_said=user_said[:180],
                 bot_said=bot_said[:220],
             )
