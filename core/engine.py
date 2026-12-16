@@ -257,7 +257,7 @@ class HumanAgentEngine:
                         "done_append": {"type": "string", "description": "可选：刚完成翻篇的事，记下后就不会重复做"},
                         "next_plan": {"type": "string", "description": "待会儿想做什么"},
                         "next_check_minutes": {"type": "integer", "description": "大概多少分钟后再看手机（15~120）"},
-                        "going_to_sleep": {"type": "boolean", "description": "如果准备睡觉设 true"},
+                        "going_to_sleep": {"type": "boolean", "description": "仅在 22:30 以后真准备关灯睡觉时设 true；22:30 之前绝不设 true"},
                         "in_scene": {
                             "type": "boolean",
                             "description": "仅当你此刻真的身处进行中的外出/现场互动（如正在餐厅聚餐、看脱口秀/电影、逛街、爬山、清吧等）设 true；回家/在工位/睡觉或只是嘴上聊过去未来的计划时务必设 false",

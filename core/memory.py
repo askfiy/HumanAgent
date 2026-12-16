@@ -575,6 +575,10 @@ class MemorySystem:
         done_str = "；".join(done_parts[-6:]) if done_parts else "暂无"
 
         # Compute next wake time: thin guardrail 15..120 min daytime; sleep until ~08:05 next morning
+        # Guardrail: prevent premature full-night sleep loops before 22:30
+        is_late_enough_to_sleep = (dt.hour >= 23) or (dt.hour == 22 and dt.minute >= 30) or (dt.hour < 7)
+        if going_to_sleep and not is_late_enough_to_sleep:
+            going_to_sleep = False
         if going_to_sleep or (1 <= dt.hour < 7):
             next_dt = dt.replace(hour=8, minute=5, second=0, microsecond=0)
             if dt.hour >= 8:
