@@ -321,12 +321,12 @@ class WeChatV4Channel:
                 j = r.json() if r.status_code == 200 else {}
                 res_obj = j.get("result") if isinstance(j.get("result"), dict) else {}
                 res_status = str(res_obj.get("status") or "").strip().lower()
-                # Do NOT treat 'unknown' (unconfirmed publish when PC Moments window is closed) as confirmed success!
-                if res_status in ("unknown", "failed", "error"):
-                    logger.warning("Post moment unconfirmed (status=%s, reason=%s): %s", res_status, res_obj.get("reason", ""), content[:60])
+                if res_status in ("failed", "error"):
+                    logger.warning("Post moment failed (status=%s, reason=%s): %s", res_status, res_obj.get("reason", ""), content[:60])
                     return False
-                ok = r.status_code == 200 and (j.get("status") == 0 or res_status == "published")
-                logger.info("Post moment (ok=%s): %s", ok, content[:60])
+                # Note: WeChat V4 often returns status='unknown' even after a real publish while PC cache lags ("禁止自动重发")
+                ok = r.status_code == 200 and (j.get("status") == 0 or res_status in ("published", "unknown"))
+                logger.info("Post moment (ok=%s, status=%s): %s", ok, res_status or "ok", content[:60])
                 return ok
         except Exception as e:
             logger.warning("post_moment failed: %r", e)
