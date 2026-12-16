@@ -763,14 +763,18 @@ class HumanAgentEngine:
             if not prompt:
                 return
             model_name = str(getattr(self.llm, "compiler_model_name", "") or self.llm.model_name).strip()
+            extra = {"reasoning_effort": "low"} if "gpt-" in model_name.lower() else None
+            kwargs: dict[str, Any] = {
+                "model": model_name,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.75,
+                "max_tokens": 1200,
+            }
+            if extra:
+                kwargs["extra_body"] = extra
             resp = await asyncio.wait_for(
-                self.llm.client.chat.completions.create(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
-                    temperature=0.75,
-                    max_tokens=700,
-                ),
-                timeout=15.0,
+                self.llm.client.chat.completions.create(**kwargs),
+                timeout=25.0,
             )
             raw = str((resp.choices[0].message.content or "") if resp.choices else "").strip()
             if not raw:
