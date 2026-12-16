@@ -168,7 +168,7 @@ class PostMomentAction:
                 await mem.record_moment_posted()
                 await mem.append_raw_note("moment_posted", f"发了朋友圈：「{txt}」" + (f" (配图：{cap_str})" if cap_str else ""))
             return ActionResult(ok=True, text=f"朋友圈已发出：「{txt}」" + (f"（带{len(imgs)}张配图：{cap_str}）" if imgs else ""))
-        return ActionResult(ok=False, text="朋友圈暂时没发出去")
+        return ActionResult(ok=False, text="刚才朋友圈一直转圈没确认发出去（先别连续重发，如实跟对方说刚卡住没发上去即可）")
 
 
 class InteractMomentAction:
