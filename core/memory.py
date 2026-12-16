@@ -750,10 +750,8 @@ class MemorySystem:
                     raw_lines.append(f"[{t}][{scope}] {who}: {txt}")
                 else:
                     raw_lines.append(f"[{t}][{et}] {txt}")
-        if raw_lines:
-            sections.append(f"### 1. 全天完整原始消息与生活记录（raw/{y}/{m}/{d}.jsonl，共 {len(raw_lines)} 条）\n" + "\n".join(raw_lines))
-
-        # 2. Daily world_events/YYYY/MM/DD.json (if present)
+        # 2. Daily world_events/YYYY/MM/DD.json (HIGHEST PRIORITY: never truncated out of the middle!)
+        we_section = ""
         we_p = self.root.parent / "world_events" / y / m / f"{d}.json"
         if we_p.exists():
             try:
@@ -763,13 +761,19 @@ class MemorySystem:
                     if isinstance(ev, dict):
                         ev_txt = str(ev.get("summary") or ev.get("text") or "").strip()
                         if ev_txt:
-                            ev_lines.append(f"- [{ev.get('time', '')}] ({ev.get('category') or ev.get('track') or ev.get('kind') or 'daily'}) {ev_txt}")
+                            line = f"- [{ev.get('time', '')}] ({ev.get('category') or ev.get('track') or ev.get('kind') or 'daily'}) {ev_txt}"
+                            if ev.get("inner_thought"):
+                                line += f" ｜当时心里({ev.get('inner_mood', '有感')})：{str(ev.get('inner_thought')).strip()}"
+                            ev_lines.append(line)
                 if ev_lines:
-                    sections.append(f"### 2. 当天发生的现实小插曲（world_events/{y}/{m}/{d}.json）\n" + "\n".join(ev_lines))
+                    we_section = f"### 1. 当天发生的全部现实事件与当时心声（world_events/{y}/{m}/{d}.json，共 {len(ev_lines)} 条）\n" + "\n".join(ev_lines)
+                    if len(we_section) > 15000:
+                        we_section = we_section[:5000] + "\n...（部分较早小插曲略）...\n" + we_section[-9800:]
             except Exception:
                 pass
 
-        # 3. Same-day real-time inner monologues from inner_thoughts.jsonl (if present)
+        # 3. Same-day real-time inner monologues from inner_thoughts.jsonl (sampled evenly across whole day if long)
+        it_section = ""
         if self.inner_thoughts_path.exists():
             it_lines: list[str] = []
             try:
@@ -778,7 +782,7 @@ class MemorySystem:
                     if not ln:
                         continue
                     rec = json.loads(ln)
-                    if isinstance(rec, dict) and str(rec.get("date") or "") == date_str:
+                    if isinstance(rec, dict) and str(rec.get("date") or "") == date_str and rec.get("kind") != "world_event":
                         t = str(rec.get("time") or "")[:5]
                         sp = str(rec.get("speaker_name") or "")
                         mood = str(rec.get("mood") or "")
@@ -789,16 +793,39 @@ class MemorySystem:
             except Exception:
                 pass
             if it_lines:
-                sections.append("### 3. 当天聊天时的实时内心独白（inner_thoughts.jsonl）\n" + "\n".join(it_lines))
+                # Keep full if short; otherwise sample evenly + always keep last 12 bedtime thoughts
+                if len("\n".join(it_lines)) > 11000 and len(it_lines) > 45:
+                    tail_keep = it_lines[-14:]
+                    head_pool = it_lines[:-14]
+                    step = max(1, len(head_pool) // 30)
+                    sampled = head_pool[::step][:30] + tail_keep
+                    it_section = f"### 2. 当天聊天时的实时内心独白（全天采样 {len(sampled)}/{len(it_lines)} 条）\n" + "\n".join(sampled)
+                else:
+                    it_section = "### 2. 当天聊天时的实时内心独白（inner_thoughts.jsonl）\n" + "\n".join(it_lines)
+
+        # 1. Raw chat & life records get the remaining budget (preserving morning + afternoon/evening + bedtime!)
+        raw_section = ""
+        if raw_lines:
+            raw_budget = max(12000, max_chars - len(we_section) - len(it_section) - 200)
+            raw_body = "\n".join(raw_lines)
+            if len(raw_body) > raw_budget:
+                # 3-slice coverage: morning (22%), afternoon/evening climax (38%), late night/bedtime (40%)
+                n = len(raw_lines)
+                s1 = "\n".join(raw_lines[: max(1, int(n * 0.18))])[: int(raw_budget * 0.22)]
+                mid_start = int(n * 0.45)
+                mid_end = int(n * 0.78)
+                s2 = "\n".join(raw_lines[mid_start:mid_end])[: int(raw_budget * 0.38)]
+                s3 = "\n".join(raw_lines[mid_end:])[-int(raw_budget * 0.38) :]
+                raw_body = f"{s1}\n...（上午部分日常略）...\n{s2}\n...（傍晚过渡略）...\n{s3}"
+            raw_section = f"### 3. 全天原始消息与生活记录（raw/{y}/{m}/{d}.jsonl，共 {len(raw_lines)} 条）\n{raw_body}"
+
+        for sec in (we_section, it_section, raw_section):
+            if sec:
+                sections.append(sec)
 
         if not sections:
             return ""
-        joined = "\n\n".join(sections)
-        if len(joined) <= max_chars:
-            return joined
-        head = int(max_chars * 0.42)
-        tail = max_chars - head - 60
-        return joined[:head] + "\n...（当天记录极长，中间极少量常规寒暄略）...\n" + joined[-tail:]
+        return "\n\n".join(sections)[:max_chars]
 
     async def mark_date_compiled(self, date_str: str) -> None:
         self._meta.setdefault("daily_stats", {}).setdefault(date_str, {})["compiled"] = True
