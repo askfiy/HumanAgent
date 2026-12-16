@@ -35,6 +35,10 @@ class LLMRuntime:
         api_key = str(cfg.get("api_key") or "").strip()
         if cfg.get("api_key_env"):
             api_key = os.getenv(str(cfg["api_key_env"]), api_key).strip()
+        if cfg.get("codex_config") and (not base_url or not api_key):
+            c_url, c_tok = _read_codex_toml(str(cfg["codex_config"]))
+            base_url = base_url or c_url
+            api_key = api_key or c_tok
         if cfg.get("secrets_file") and not api_key:
             sp = Path(str(cfg["secrets_file"]))
             if not sp.is_absolute() and base_dir is not None:
@@ -47,10 +51,6 @@ class LLMRuntime:
                         base_url = base_url or str(sec.get("base_url") or "").strip().rstrip("/")
                 except Exception as e:
                     logger.warning("Failed to read secrets_file %s: %r", sp, e)
-        if cfg.get("codex_config") and (not base_url or not api_key):
-            c_url, c_tok = _read_codex_toml(str(cfg["codex_config"]))
-            base_url = base_url or c_url
-            api_key = api_key or c_tok
 
         self.base_url = base_url or "https://api.openai.com/v1"
         self.api_key = api_key or os.getenv("OPENAI_API_KEY", "")
@@ -71,7 +71,7 @@ class LLMRuntime:
     def extra_body(self, effort: str = "") -> dict[str, Any] | None:
         """Returns provider-appropriate extra_body (only sends reasoning_effort for OpenAI GPT reasoning models)."""
         if "gpt-" in self.model_name.lower():
-            eff = effort or self.reasoning_effort or "medium"
+            eff = self.reasoning_effort or effort or "high"
             return {"reasoning_effort": eff}
         return None
 

@@ -585,10 +585,10 @@ class HumanAgentEngine:
             tools = self._build_kernel_tools(scope="chat", env=env, collected_attachments=collected_attachments, flags=flags)
 
             chat_settings = ModelSettings(
-                temperature=0.86,
+                temperature=0.84,
                 top_p=0.92,
-                max_tokens=1200,
-                extra_body=self.llm.extra_body("low"),
+                max_tokens=4096,
+                extra_body=self.llm.extra_body("high"),
             )
             agent = Agent(
                 name="ChatAgent",
@@ -808,14 +808,18 @@ class HumanAgentEngine:
             return draft
         model_name = str(getattr(self.llm, "compiler_model_name", "") or self.llm.model_name).strip()
         try:
+            extra = {"reasoning_effort": "low"} if "gpt-" in model_name.lower() else None
+            kwargs: dict[str, Any] = {
+                "model": model_name,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.15,
+                "max_tokens": 1200,
+            }
+            if extra:
+                kwargs["extra_body"] = extra
             resp = await asyncio.wait_for(
-                self.llm.client.chat.completions.create(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
-                    temperature=0.15,
-                    max_tokens=900,
-                ),
-                timeout=8.0,
+                self.llm.client.chat.completions.create(**kwargs),
+                timeout=15.0,
             )
             out = str((resp.choices[0].message.content or "") if resp.choices else "").strip()
             if not out or out.upper().startswith("PASS"):

@@ -18,13 +18,14 @@ location:
 
 llm:
   provider: openai_compat
-  base_url: https://qianfan.baidubce.com/v2/tokenplan/personal
-  model: deepseek-v4.1-flash-1017
-  vision_model: deepseek-v4.1-flash-1017
-  compiler_model: deepseek-v4.1-flash-1017
-  fallback_model: glm-5.4
+  codex_config: ~/.codex/config.toml
+  model: gpt-6.3-astra
+  vision_model: gpt-6.3-astra
+  compiler_model: gpt-6.3-astra
+  fallback_model: gpt-6.2-sol
+  reasoning_effort: high
   secrets_file: data/llm_secrets.json
-  timeout_sec: 45
+  timeout_sec: 90
 
 channel:
   type: wechat_v4
