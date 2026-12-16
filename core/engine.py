@@ -574,10 +574,10 @@ class HumanAgentEngine:
             tools = self._build_kernel_tools(scope="chat", env=env, collected_attachments=collected_attachments, flags=flags)
 
             chat_settings = ModelSettings(
-                temperature=0.80,
-                top_p=0.90,
-                max_tokens=1500,
-                extra_body=self.llm.extra_body("medium"),
+                temperature=0.86,
+                top_p=0.92,
+                max_tokens=1200,
+                extra_body=self.llm.extra_body("low"),
             )
             agent = Agent(
                 name="ChatAgent",
@@ -639,7 +639,12 @@ class HumanAgentEngine:
             has_more = self._consume_snapshot(chat_id, len(snapshot))
 
             if self.speech_check and raw_out and "[SILENT]" not in raw_out.upper():
-                raw_out = await self._polish_speech_if_needed(raw_out, batch_texts)
+                recent_bot_msgs = [
+                    str(m.get("text") or "")
+                    for m in short_msgs
+                    if m.get("role") == "assistant" and str(m.get("text") or "").strip()
+                ][-5:]
+                raw_out = await self._polish_speech_if_needed(raw_out, batch_texts, recent_bot_msgs)
 
             bubbles = split_bubbles(raw_out)
             if self.channel:
@@ -774,14 +779,20 @@ class HumanAgentEngine:
         except Exception as e:
             logger.debug("[InnerThought] skipped: %r", e)
 
-    async def _polish_speech_if_needed(self, draft: str, batch_texts: list[str]) -> str:
-        """Minimal-edit Chinese fluency & logic proofreader before sending (defaults to PASS)."""
+    async def _polish_speech_if_needed(self, draft: str, batch_texts: list[str], recent_bot_msgs: list[str] | None = None) -> str:
+        """Minimal-edit Chinese fluency, anti-repetition & anti-AI-preachiness proofreader before sending."""
         cleaned_draft = "\n".join(clean_speech(ln) for ln in (draft or "").splitlines() if clean_speech(ln))
         # Skip short punchy replies (<14 chars) so fast 1-liners stay zero-latency and untouched
         if len(cleaned_draft) < 14:
             return draft
         recent_user = "\n".join(f"- {t[:120]}" for t in (batch_texts or [])[-3:] if t.strip()) or "（无）"
-        prompt = self.prompts.render("chat.speech_check", recent_user=recent_user, draft=cleaned_draft)
+        recent_bot = "\n".join(f"- {t[:100]}" for t in (recent_bot_msgs or [])[-5:] if t.strip()) or "（无）"
+        prompt = self.prompts.render(
+            "chat.speech_check",
+            recent_bot=recent_bot,
+            recent_user=recent_user,
+            draft=cleaned_draft,
+        )
         if not prompt:
             return draft
         model_name = str(getattr(self.llm, "compiler_model_name", "") or self.llm.model_name).strip()
@@ -790,7 +801,7 @@ class HumanAgentEngine:
                 self.llm.client.chat.completions.create(
                     model=model_name,
                     messages=[{"role": "user", "content": prompt}],
-                    temperature=0.12,
+                    temperature=0.15,
                     max_tokens=900,
                 ),
                 timeout=8.0,
@@ -800,13 +811,14 @@ class HumanAgentEngine:
                 return draft
             if out.upper().startswith("FIX|"):
                 fixed = out.split("|", 1)[1].strip()
-                # Safety guardrails: keep reasonable length and never leak AI meta-words
+                # Allow trimming redundant caretaking closers down to a crisp 1-liner while guarding against empty/meta leaks
                 if (
                     fixed
-                    and 0.45 * len(cleaned_draft) <= len(fixed) <= 1.7 * len(cleaned_draft) + 12
+                    and len(fixed) >= 2
+                    and 0.22 * len(cleaned_draft) <= len(fixed) <= 1.5 * len(cleaned_draft) + 10
                     and not any(bad in fixed.lower() for bad in ("ai", "大模型", "提示词", "机器人", "草稿"))
                 ):
-                    logger.info("[SpeechCheck] Fixed awkward reply: %r -> %r", cleaned_draft[:60], fixed[:60])
+                    logger.info("[SpeechCheck] Fixed reply: %r -> %r", cleaned_draft[:60], fixed[:60])
                     return fixed
         except Exception as e:
             logger.debug("[SpeechCheck] Skipped due to %r", e)
