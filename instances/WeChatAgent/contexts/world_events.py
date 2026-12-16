@@ -582,11 +582,24 @@ class WorldEventsContext:
                     self._save_state()
                 return
             for e in unseen[:3]:
-                await engine.record_event_thought(
+                res = await engine.record_event_thought(
                     event_summary=str(e.get("summary") or "").strip(),
                     event_time=str(e.get("time") or "").strip(),
                     category=str(e.get("category") or "life").strip(),
                 )
+                if isinstance(res, dict) and res.get("thought"):
+                    # Persist directly onto the event record in YYYY/MM/DD.json so the world timeline keeps it permanently
+                    td = str(e.get("date") or today_str())
+                    day_evts = self._load_day_events(td)
+                    changed = False
+                    for item in day_evts:
+                        if item.get("ts") == e.get("ts") or (item.get("time") == e.get("time") and item.get("summary") == e.get("summary")):
+                            item["inner_mood"] = str(res.get("mood") or "有感")
+                            item["inner_thought"] = str(res.get("thought") or "").strip()
+                            changed = True
+                            break
+                    if changed:
+                        self._save_day_events(td, day_evts)
                 self._state["last_thought_event_ts"] = max(
                     float(self._state.get("last_thought_event_ts") or 0.0),
                     float(e.get("ts") or time.time()),

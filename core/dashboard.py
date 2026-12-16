@@ -169,8 +169,11 @@ async function refresh(){
     const people = d.people || {};
     const pNames = Object.keys(people);
     const allThs = (d.inner_thoughts || []).slice().reverse();
+    const isEvtThought = t => t.kind === 'world_event' || t.chat_id === '__world_event__';
+    const chatThs = allThs.filter(t => !isEvtThought(t));
+    const evtThoughts = allThs.filter(isEvtThought);
     const nameSet = new Set(pNames);
-    allThs.forEach(t => { if (t.speaker_name) nameSet.add(t.speaker_name); });
+    chatThs.forEach(t => { if (t.speaker_name) nameSet.add(t.speaker_name); });
     const allNames = Array.from(nameSet);
 
     if (thoughtFilter !== '__ALL__' && !nameSet.has(thoughtFilter)) thoughtFilter = '__ALL__';
@@ -182,37 +185,21 @@ async function refresh(){
         `<button class="tab ${n===thoughtFilter?'active':''}" onclick="pickFilter('${esc(n)}')">${esc(n)}</button>`
       ).join('');
 
-    const ths = thoughtFilter === '__ALL__' ? allThs : allThs.filter(t => t.speaker_name === thoughtFilter);
+    const ths = thoughtFilter === '__ALL__' ? chatThs : chatThs.filter(t => t.speaker_name === thoughtFilter);
     if(ths.length){
       const top = ths[0];
-      const isEvtTop = top.kind === 'world_event' || top.chat_id === '__world_event__';
-      document.getElementById('mood-badge').textContent = isEvtTop
-        ? ('🌍 ' + (top.mood || '有感'))
-        : ((top.mood || '平静') + ' · ' + (top.warmth ?? '-') + '/100');
-      const topChat = ths.find(t => t.kind !== 'world_event' && t.chat_id !== '__world_event__' && t.warmth != null);
-      if (topChat) {
-        document.getElementById('warmth-box').innerHTML =
-          `<div class="warmth-wrap">对「${esc(topChat.speaker_name)}」实时温度：<b>${topChat.warmth}</b> / 100<div class="warmth-bar"><div class="warmth-fill" style="width:${Math.max(0,Math.min(100,topChat.warmth||0))}%"></div></div></div>`;
-      } else {
-        document.getElementById('warmth-box').innerHTML = '';
-      }
-      document.getElementById('thoughts-list').innerHTML = ths.slice(0,25).map(t=>{
-        const isEvt = t.kind === 'world_event' || t.chat_id === '__world_event__';
-        const badgeTxt = isEvt ? esc(t.mood || '有感') : `${esc(t.mood || '平静')} · ${t.warmth ?? '-'}`;
-        const label = isEvt ? `🌍 ${esc(t.speaker_name || '现实见闻')}` : esc(t.speaker_name);
-        const ctxHtml = isEvt
-          ? `<div class="thought-ctx">事发：${esc(t.user_said)}</div>`
-          : `<div class="thought-ctx">TA：${esc(t.user_said)}<br/>她：${esc(t.bot_said)}</div>`;
-        return `
-        <div class="thought-item" ${isEvt ? 'style="border-left-color:var(--teal);background:#f4f9f8"' : ''}>
+      document.getElementById('mood-badge').textContent = (top.mood || '平静') + ' · ' + (top.warmth ?? '-') + '/100';
+      document.getElementById('warmth-box').innerHTML =
+        `<div class="warmth-wrap">对「${esc(top.speaker_name)}」实时温度：<b>${top.warmth ?? '-'}</b> / 100<div class="warmth-bar"><div class="warmth-fill" style="width:${Math.max(0,Math.min(100,top.warmth||0))}%"></div></div></div>`;
+      document.getElementById('thoughts-list').innerHTML = ths.slice(0,25).map(t=>`
+        <div class="thought-item">
           <div class="thought-head">
-            <span><b style="cursor:pointer" onclick="pickFilter('${esc(t.speaker_name)}')">${label}</b> · ${esc((t.time||'').slice(0,5))}</span>
-            <span class="badge" ${isEvt ? 'style="background:#e3f1ee;color:var(--teal)"' : ''}>${badgeTxt}</span>
+            <span><b style="cursor:pointer" onclick="pickFilter('${esc(t.speaker_name)}')">${esc(t.speaker_name)}</b> · ${esc((t.time||'').slice(0,5))}</span>
+            <span class="badge">${esc(t.mood || '平静')} · ${t.warmth ?? '-'}</span>
           </div>
           <div class="thought-os">「${esc(t.thought)}」</div>
-          ${ctxHtml}
-        </div>`;
-      }).join('');
+          <div class="thought-ctx">TA：${esc(t.user_said)}<br/>她：${esc(t.bot_said)}</div>
+        </div>`).join('');
     } else {
       document.getElementById('mood-badge').textContent = '待更新';
       document.getElementById('warmth-box').innerHTML = '';
@@ -246,15 +233,19 @@ async function refresh(){
     ).join('');
 
     const evts = (d.world_events || []).slice().reverse();
-    const evtThoughts = allThs.filter(t => t.kind === 'world_event' || t.chat_id === '__world_event__');
     document.getElementById('evt-count').textContent = evts.length + ' 条';
     document.getElementById('events-list').innerHTML = evts.length
       ? evts.map(e=>{
           const sum = String(e.summary || '');
-          const head = sum.slice(0, 22);
-          const mt = head ? evtThoughts.find(t => String(t.user_said || '').startsWith(head)) : null;
-          const osHtml = mt
-            ? `<div style="margin-top:6px;padding:6px 9px;border-radius:6px;background:#eef6f4;border-left:3px solid var(--teal);font-size:12.5px;color:var(--ink);line-height:1.55"><b style="color:var(--teal)">💭 ${esc(mt.mood || '有感')}</b>：「${esc(mt.thought)}」</div>`
+          let mood = e.inner_mood || '';
+          let thought = e.inner_thought || '';
+          if (!thought) {
+            const head = sum.slice(0, 22);
+            const mt = head ? evtThoughts.find(t => String(t.user_said || '').startsWith(head)) : null;
+            if (mt) { mood = mt.mood || '有感'; thought = mt.thought || ''; }
+          }
+          const osHtml = thought
+            ? `<div style="margin-top:6px;padding:6px 9px;border-radius:6px;background:#eef6f4;border-left:3px solid var(--teal);font-size:12.5px;color:var(--ink);line-height:1.55"><b style="color:var(--teal)">💭 ${esc(mood || '有感')}</b>：「${esc(thought)}」</div>`
             : '';
           return `<div class="evt"><span class="evt-time">[${esc(e.time)}]</span>${esc(sum)}${osHtml}</div>`;
         }).join('')
