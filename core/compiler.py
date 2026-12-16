@@ -183,7 +183,7 @@ class WikiCompiler:
             prev_summaries=prev_summaries,
             transcript=transcript[:6000],
         )
-        summary = await self._call_text_llm(prompt, temperature=0.2, max_tokens=2400, timeout=50.0, tag="ObjSummary")
+        summary = await self._call_text_llm(prompt, temperature=0.2, max_tokens=4096, timeout=60.0, tag="ObjSummary")
         if not summary or summary.upper().startswith("SKIP") or len(summary) < 12:
             return None
         rec = await self.mem.append_chat_summary(
