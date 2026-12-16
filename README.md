@@ -10,7 +10,7 @@
 
 - **微内核 + 全外挂插件架构**：`core/` 不含任何具体人设、城市或 IM 硬编码，通过 `ChannelProtocol` / `ContextProtocol` / `ActionProtocol` / `VoiceProviderProtocol` / `ImageProviderProtocol` 灵活扩展，同时原生支持标准 **MCP Server**（`stdio` / `streamable-http`）。
 - **透明白盒 Markdown 记忆系统（无黑盒向量库）**：
-  - `raw/YYYY/MM/DD.jsonl`：不可变原始聊天与事件底稿，支持关键词/日期全文反查（`recall_memory`）；
+  - `raw/YYYY/MM/DD.jsonl` + **零依赖中文 BM25 全库检索引擎（`core/bm25.py`）**：不可变原始聊天与事件底稿，内置 Okapi BM25 混合中英文分词索引（< 5ms 延迟），支持**每轮来信自动预检索历史相关原话**防失忆，以及角色发问前主动调用 `recall_memory` 相关性排序反查；
   - `chats/<chat_id>.jsonl`：按会话只增不覆写的**客观聊天摘要层**（每段新对话自动提炼第三人称纯客观事实并直接注入该会话上下文，彻底防止高频长聊滚动失忆）；
   - `today_summary.md` + `recent_media.json`：由客观摘要零成本派生的当日总览与最近 20 条收发图片队列；
   - `timeline/YYYY/MM/DD.md` + 逐级 `INDEX.md`：每晚自动将全天压缩摘要归档为三层日期时间线（支持多模型自动降级重试与失败退避）；

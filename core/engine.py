@@ -195,20 +195,22 @@ class HumanAgentEngine:
     ) -> list[FunctionTool]:
         tools: list[FunctionTool] = []
 
-        # 1. Built-in recall_memory
+        # 1. Built-in recall_memory (powered by Okapi BM25 index across all white-box memory)
         async def _recall(ctx: Any, args_json: str) -> str:
             args = json.loads(args_json or "{}")
             return self.mem.recall(
                 str(args.get("target") or ""),
                 date_filter=str(args.get("date") or ""),
+                chat_id=str(env.get("chat_id") or ""),
             )
 
         tools.append(
             FunctionTool(
                 name="recall_memory",
                 description=(
-                    "翻看过去的记忆：支持按事件/话题关键词全文反查哪天几点聊过什么（如 '钩针'、'北高峰'、'健身'），"
-                    "也支持按日期查当天记录（如 '2026-12-13' 或 '2026-12'）、按人名/群名查档案、或查跨月总览 'timeline/INDEX.md'。"
+                    "用 BM25 全库检索过去的记忆（聊天原话/客观摘要/时间线/日记/人物卡/身边事件）："
+                    "准备追问对方职业、爱好、过往承诺、某件旧事，或核实对方之前有没有提过某句话前，先搜一下防止失忆重复问！"
+                    "也支持查日期(YYYY-MM-DD / YYYY-MM)、人名/群名或路径。"
                 ),
                 params_json_schema={
                     "type": "object",
@@ -562,16 +564,30 @@ class HumanAgentEngine:
                 mark = "【刚发】" if idx >= new_start else ""
                 lines.append(f"{mark}[{who}]: {m.get('text', '')}")
 
-            # Bridge earlier objective chat summaries directly above the recent 56 verbatim turns so she NEVER loses mid-day continuity!
+            # Bridge earlier objective chat summaries + zero-latency BM25 pre-recall right above the 56 verbatim turns!
             prior_sum = self.mem.format_chat_summaries(chat_id, limit=20, max_chars=2400)
             prior_summary_block = (
                 f"【更早聊过的前情客观摘要（紧接在下面聊天记录之前，事实均已发生、直接记在脑子里即可）】\n{prior_sum}\n\n"
                 if prior_sum
                 else ""
             )
+            oldest_short_ts = float(short_msgs[0].get("ts") or 0.0) if short_msgs else 0.0
+            auto_hits = self.mem.auto_recall_for_turn(
+                batch_texts,
+                chat_id=chat_id,
+                exclude_after_ts=oldest_short_ts,
+                top_k=5,
+                max_chars=1200,
+            )
+            auto_recall_block = (
+                f"【BM25 自动翻出的相关历史原话与事实（与对方刚发的这句高度相关，核实前情防失忆，已翻篇的事别无故重提）】\n{auto_hits}\n\n"
+                if auto_hits
+                else ""
+            )
             user_text = self.prompts.render(
                 "chat.user_prompt",
                 prior_summary_block=prior_summary_block,
+                auto_recall_block=auto_recall_block,
                 history_lines="\n".join(lines),
             )
             run_input: Any = (

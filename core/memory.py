@@ -30,6 +30,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .bm25 import MemoryBM25Index, tokenize as bm25_tokenize
+
 logger = logging.getLogger("human_agent.memory")
 TZ = timezone(timedelta(hours=8))
 
@@ -88,6 +90,7 @@ class MemorySystem:
         self._load_meta()
         self._load_recent_media()
         self._hydrate_recent_short_windows()
+        self.bm25 = MemoryBM25Index(self.root)
 
     def _ensure_dirs(self) -> None:
         for d in (self.root, self.raw_dir, self.chats_dir, self.timeline_dir, self.diary_dir, self.wiki_dir, self.people_dir, self.groups_dir):
@@ -1204,8 +1207,46 @@ class MemorySystem:
                     return out
         return out
 
-    def recall(self, target: str, date_filter: str = "") -> str:
-        """Human-style memory recall: exact path, date(YYYY-MM-DD/YYYY-MM), person/group wiki, or full-text search across wiki/timeline/raw."""
+    def auto_recall_for_turn(
+        self,
+        query_texts: list[str],
+        *,
+        chat_id: str = "",
+        exclude_after_ts: float = 0.0,
+        top_k: int = 5,
+        max_chars: int = 1200,
+    ) -> str:
+        """Zero-LLM-cost (<5ms) automatic BM25 pre-recall of older memory relevant to the incoming message(s)."""
+        cleaned_parts: list[str] = []
+        for t in (query_texts or [])[-3:]:
+            s = re.sub(r"^\[(?:语音|图片|表情包)[^\]]*\]\s*", "", str(t or "")).strip()
+            if s:
+                cleaned_parts.append(s)
+        query = " ".join(cleaned_parts).strip()
+        if len(query) < 3 or len(bm25_tokenize(query)) < 2:
+            return ""
+        hits = self.bm25.search(
+            query,
+            chat_id=chat_id,
+            exclude_raw_after_ts=exclude_after_ts,
+            sources={"raw", "chat_summary", "world_event", "diary", "timeline"},
+            top_k=top_k,
+            min_score=4.5,
+        )
+        if not hits:
+            return ""
+        lines: list[str] = []
+        total = 0
+        for _, doc in hits:
+            ln = f"- {doc.text[:220]}"
+            if total + len(ln) + 1 > max_chars:
+                break
+            lines.append(ln)
+            total += len(ln) + 1
+        return "\n".join(lines)
+
+    def recall(self, target: str, date_filter: str = "", *, chat_id: str = "") -> str:
+        """Human-style memory recall: exact path, date(YYYY-MM-DD/YYYY-MM), person/group wiki, or BM25 ranked search across all memory."""
         q = (target or "").strip()
         df = (date_filter or "").strip()
         if not q and not df:
@@ -1248,13 +1289,12 @@ class MemorySystem:
                 return f"=== {yr_idx} ===\n" + self.read_file(yr_idx, 3000)
             return f"没有找到 {q} 的年度记忆索引"
 
-        # 3. Person/group filename match + full-text keyword search across wiki/, timeline/, and raw/
-        tokens = [t.lower() for t in re.split(r"[\s,，、/]+", q) if t.strip()]
+        # 3. Person/group filename match + Okapi BM25 ranked search across raw/, chats/, timeline/, diary/, wiki/, world_events/
         q_low = q.lower()
         q_norm = _safe_filename(q).lower()
         sections: list[str] = []
 
-        # 3a. Wiki / Timeline filename match
+        # 3a. Exact/partial Wiki filename match
         if not df:
             for f in sorted(self.wiki_dir.rglob("*.md")):
                 if f.name.lower() in ("index.md", "log.md"):
@@ -1267,48 +1307,20 @@ class MemorySystem:
                     if len(sections) >= 2:
                         break
 
-        # 3b. Full-text content match across timeline/ & wiki/
-        md_hits: list[str] = []
-        for base_dir in (self.timeline_dir, self.wiki_dir):
-            if not base_dir.exists():
-                continue
-            for f in sorted(base_dir.rglob("*.md"), reverse=True):
-                if f.name.lower() in ("index.md", "log.md"):
-                    continue
-                rel = str(f.relative_to(self.root)).replace("\\", "/")
-                if df and base_dir == self.timeline_dir:
-                    d_part = rel.replace("timeline/", "").replace(".md", "").replace("/", "-")
-                    if not d_part.startswith(df):
-                        continue
-                txt = f.read_text(encoding="utf-8", errors="replace")
-                matched_lns = [ln.strip() for ln in txt.splitlines() if ln.strip() and any(tok in ln.lower() for tok in tokens)]
-                if matched_lns:
-                    md_hits.append(f"[{rel}]\n  " + "\n  ".join(matched_lns[:4]))
-                    if len(md_hits) >= 4:
-                        break
-        if md_hits:
-            sections.append("=== 摘要/档案命中 ===\n" + "\n".join(md_hits))
-
-        # 3c. Full-text reverse-chronological search across raw/**/*.jsonl (gives exact date + HH:MM + original quotes!)
-        raw_hits = self._search_raw_jsonl(tokens, date_filter=df, max_hits=8)
-        if len(raw_hits) < 2:
-            # Fallback for unspaced Chinese phrases (e.g. "自己练的模型" -> 2-char content bigrams)
-            stop_bi = {"什么", "怎么", "自己", "我们", "你们", "他们", "就是", "一个", "不是", "可以", "还是", "没有", "已经", "那个", "这个"}
-            extra_toks: list[str] = []
-            for tok in tokens:
-                cjk = "".join(re.findall(r"[\u4e00-\u9fff]+", tok))
-                if len(cjk) >= 4:
-                    for i in range(len(cjk) - 1):
-                        bi = cjk[i : i + 2]
-                        if bi not in stop_bi and bi not in extra_toks:
-                            extra_toks.append(bi)
-            if extra_toks:
-                raw_hits = self._search_raw_jsonl(tokens + extra_toks[:8], date_filter=df, max_hits=8)
-        if raw_hits:
-            sections.append("=== 原始聊天记录命中（含准确日期与时间） ===\n" + "\n".join(raw_hits))
+        # 3b. Okapi BM25 ranked retrieval across entire white-box memory corpus
+        bm25_hits = self.bm25.search(q, chat_id=chat_id, date_filter=df, top_k=10, min_score=1.8)
+        if bm25_hits:
+            hit_lines = [f"- (相关度 {sc:.1f}) {doc.text}" for sc, doc in bm25_hits]
+            sections.append("=== BM25 全库记忆相关性命中（按相关度排序，含准确日期时间） ===\n" + "\n".join(hit_lines))
+        else:
+            # Fallback substring search for very short 1-char / rare literal queries
+            tokens = [t.lower() for t in re.split(r"[\s,，、/]+", q) if t.strip()]
+            raw_hits = self._search_raw_jsonl(tokens, date_filter=df, max_hits=6)
+            if raw_hits:
+                sections.append("=== 原始聊天记录命中 ===\n" + "\n".join(raw_hits))
 
         if sections:
             result = "\n\n".join(sections)
-            return result[:4200]
+            return result[:4400]
 
         return f"没在记忆库里搜到关于「{q}」的记录。你可以换个更短的关键词，或查看目录：\n" + self.list_files("timeline")
