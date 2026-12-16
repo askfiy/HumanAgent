@@ -23,7 +23,7 @@ from agents.mcp import MCPServerStdio, MCPServerStreamableHttp
 
 from .compiler import WikiCompiler
 from .llm_factory import LLMRuntime
-from .memory import MemorySystem, now_dt
+from .memory import MemorySystem, now_dt, today_str
 from .prompts import CORE_PROMPTS_PATH, PromptStore
 from .sanitizer import clean_speech, split_bubbles
 from .protocols import (
@@ -414,7 +414,7 @@ class HumanAgentEngine:
                 self.mem.cache_image(ev.chat_id, vision_url)
                 desc = await self.llm.vision_inspect(
                     vision_url,
-                    self.prompts.render("vision.describe_inbound"),
+                    self.prompts.render("vision.describe_inbound", today=today_str()),
                 )
                 desc = clean_speech(re.sub(r"\s+", " ", desc))[:220]
                 text_val = f"[图片：{desc}]" if desc else "[发来一张图片]"
@@ -562,7 +562,18 @@ class HumanAgentEngine:
                 mark = "【刚发】" if idx >= new_start else ""
                 lines.append(f"{mark}[{who}]: {m.get('text', '')}")
 
-            user_text = self.prompts.render("chat.user_prompt", history_lines="\n".join(lines))
+            # Bridge earlier objective chat summaries directly above the recent 56 verbatim turns so she NEVER loses mid-day continuity!
+            prior_sum = self.mem.format_chat_summaries(chat_id, limit=20, max_chars=2400)
+            prior_summary_block = (
+                f"【更早聊过的前情客观摘要（紧接在下面聊天记录之前，事实均已发生、直接记在脑子里即可）】\n{prior_sum}\n\n"
+                if prior_sum
+                else ""
+            )
+            user_text = self.prompts.render(
+                "chat.user_prompt",
+                prior_summary_block=prior_summary_block,
+                history_lines="\n".join(lines),
+            )
             run_input: Any = (
                 [{"role": "user", "content": [{"type": "input_text", "text": user_text}, {"type": "input_image", "image_url": active_img}]}]
                 if attach_pixels

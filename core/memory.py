@@ -1000,13 +1000,8 @@ class MemorySystem:
         if mo_idx and "暂无历史归档" not in mo_idx:
             parts.append(f"### 近期记忆索引（查某天原话、跨月旧事或搜某件事哪天发生，可调 recall_memory）\n{mo_idx}")
 
-        # Relevant chat objective summaries + subjective person/group Wiki (facts & feelings cleanly separated!)
+        # Relevant subjective person/group Wiki (current chat's objective summaries are bridged right above recent messages in user_prompt)
         if chat_id:
-            obj_sum = self.format_chat_summaries(chat_id, limit=24, max_chars=2400)
-            if obj_sum:
-                parts.append(
-                    f"### 与当前会话的客观聊天记录摘要（按时间归档的客观事实，以此为准、不遗忘前情也别无故旧事重提）\n{obj_sum}"
-                )
             if is_group:
                 c = self.ensure_chat(chat_id, is_group=True)
                 g_wiki = self._find_group_wiki(chat_id, str(c.get("name") or ""))

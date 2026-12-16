@@ -157,7 +157,7 @@ class WikiCompiler:
     ) -> dict[str, Any] | None:
         """Stage 1: Appends a strictly OBJECTIVE factual summary of unsummarized turns to chats/<chat_id>.jsonl."""
         batch = msgs if msgs is not None else self.mem.get_unsummarized_messages(chat_id, limit=80)
-        if len(batch) < 3:
+        if len(batch) < 8:
             return None
         scope_lbl = f"群聊「{chat_name}」" if is_group else f"私聊「{chat_name}」"
         date_str = str(batch[-1].get("date") or today_str())
