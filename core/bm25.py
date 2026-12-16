@@ -26,6 +26,10 @@ _STOP_TOKENS: frozenset[str] = frozenset({
     "的", "了", "呢", "吧", "啊", "呀", "嘛", "哦", "嗯", "哈", "喔", "额", "呃", "就", "都",
     "也", "还", "在", "是", "我", "你", "他", "她", "它", "有", "不", "没", "要", "会", "去",
     "来", "到", "说", "看", "想", "好", "行", "这", "那", "吗", "么", "很", "太", "真", "挺",
+    "什", "怎", "哪", "个", "一", "下", "上", "里", "外", "人", "事", "着", "过", "得", "地",
+    "给", "把", "被", "跟", "和", "与", "对", "向", "从", "比", "让", "叫", "问", "答", "回",
+    "刚", "才", "再", "又", "先", "后", "别", "只", "能", "可", "以", "为", "因", "但", "而",
+    "知", "道", "觉", "得", "样", "点", "些", "多", "少", "大", "小", "老", "新", "早", "晚",
 })
 
 _WORD_RE = re.compile(r"[a-z0-9_+#.-]{2,}", re.I)
@@ -33,7 +37,7 @@ _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 
 
 def tokenize(text: str) -> list[str]:
-    """Hybrid tokenizer: lowercase alphanumerics + CJK bigrams/trigrams (and unigrams for short runs)."""
+    """Hybrid tokenizer: lowercase alphanumerics + CJK bigrams/trigrams + high-info CJK content chars."""
     if not text:
         return []
     low = text.lower()
@@ -45,14 +49,15 @@ def tokenize(text: str) -> list[str]:
     for m in _CJK_RUN_RE.finditer(low):
         run = m.group(0)
         n = len(run)
-        if n == 1:
-            if run not in _STOP_TOKENS:
-                tokens.append(run)
-            continue
-        for i in range(n - 1):
-            bi = run[i : i + 2]
-            if bi not in _STOP_TOKENS:
-                tokens.append(bi)
+        # High-information CJK content chars (e.g. '姓', '伞', '猫', '钱') bridge queries like "我姓什么" <-> "均姓崔"
+        for ch in run:
+            if ch not in _STOP_TOKENS:
+                tokens.append(f"c:{ch}")
+        if n >= 2:
+            for i in range(n - 1):
+                bi = run[i : i + 2]
+                if bi not in _STOP_TOKENS:
+                    tokens.append(bi)
         if n >= 3:
             for i in range(n - 2):
                 tri = run[i : i + 3]
@@ -372,7 +377,8 @@ class MemoryBM25Index:
                     continue
                 matched_terms += 1
                 denom = tf + k1 * (1.0 - b + b * (doc.dl / avgdl))
-                score += idf * ((tf * (k1 + 1.0)) / denom) * (1.0 + 0.15 * min(qf - 1, 3))
+                w = 0.55 if tok.startswith("c:") else 1.0
+                score += w * idf * ((tf * (k1 + 1.0)) / denom) * (1.0 + 0.15 * min(qf - 1, 3))
 
             if score <= 0.0:
                 continue

@@ -199,8 +199,8 @@ class WikiCompiler:
         return rec
 
     async def evaluate_person_card(self, chat_id: str, *, person_name: str) -> str:
-        """Stage 2: Re-evaluates the agent's SUBJECTIVE person card strictly from accumulated objective summaries."""
-        obj_text = self.mem.format_chat_summaries(chat_id, limit=30, max_chars=4500)
+        """Stage 2: Re-evaluates the agent's person card (permanent fact sheet + subjective evaluation) from ALL objective summaries."""
+        obj_text = self.mem.format_chat_summaries(chat_id, limit=200, max_chars=5600)
         if not obj_text:
             return ""
         card_path = self.mem.resolve_person_wiki_path(person_name, chat_id)
@@ -212,7 +212,7 @@ class WikiCompiler:
             objective_summaries=obj_text,
             old_card=old_card[:1400],
         )
-        new_card = await self._call_text_llm(prompt, temperature=0.45, max_tokens=3072, timeout=75.0, tag="PersonEval")
+        new_card = await self._call_text_llm(prompt, temperature=0.45, max_tokens=6144, timeout=90.0, tag="PersonEval")
         if not new_card or len(new_card) < 80 or "##" not in new_card:
             return ""
         card_path.parent.mkdir(parents=True, exist_ok=True)
