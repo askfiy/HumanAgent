@@ -185,18 +185,34 @@ async function refresh(){
     const ths = thoughtFilter === '__ALL__' ? allThs : allThs.filter(t => t.speaker_name === thoughtFilter);
     if(ths.length){
       const top = ths[0];
-      document.getElementById('mood-badge').textContent = (top.mood || '平静') + ' · ' + (top.warmth ?? '-') + '/100';
-      document.getElementById('warmth-box').innerHTML =
-        `<div class="warmth-wrap">对「${esc(top.speaker_name)}」实时温度：<b>${top.warmth ?? '-'}</b> / 100<div class="warmth-bar"><div class="warmth-fill" style="width:${Math.max(0,Math.min(100,top.warmth||0))}%"></div></div></div>`;
-      document.getElementById('thoughts-list').innerHTML = ths.slice(0,25).map(t=>`
-        <div class="thought-item">
+      const isEvtTop = top.kind === 'world_event' || top.chat_id === '__world_event__';
+      document.getElementById('mood-badge').textContent = isEvtTop
+        ? ('🌍 ' + (top.mood || '有感'))
+        : ((top.mood || '平静') + ' · ' + (top.warmth ?? '-') + '/100');
+      const topChat = ths.find(t => t.kind !== 'world_event' && t.chat_id !== '__world_event__' && t.warmth != null);
+      if (topChat) {
+        document.getElementById('warmth-box').innerHTML =
+          `<div class="warmth-wrap">对「${esc(topChat.speaker_name)}」实时温度：<b>${topChat.warmth}</b> / 100<div class="warmth-bar"><div class="warmth-fill" style="width:${Math.max(0,Math.min(100,topChat.warmth||0))}%"></div></div></div>`;
+      } else {
+        document.getElementById('warmth-box').innerHTML = '';
+      }
+      document.getElementById('thoughts-list').innerHTML = ths.slice(0,25).map(t=>{
+        const isEvt = t.kind === 'world_event' || t.chat_id === '__world_event__';
+        const badgeTxt = isEvt ? esc(t.mood || '有感') : `${esc(t.mood || '平静')} · ${t.warmth ?? '-'}`;
+        const label = isEvt ? `🌍 ${esc(t.speaker_name || '现实见闻')}` : esc(t.speaker_name);
+        const ctxHtml = isEvt
+          ? `<div class="thought-ctx">事发：${esc(t.user_said)}</div>`
+          : `<div class="thought-ctx">TA：${esc(t.user_said)}<br/>她：${esc(t.bot_said)}</div>`;
+        return `
+        <div class="thought-item" ${isEvt ? 'style="border-left-color:#38bdf8"' : ''}>
           <div class="thought-head">
-            <span><b style="cursor:pointer" onclick="pickFilter('${esc(t.speaker_name)}')">${esc(t.speaker_name)}</b> · ${esc((t.time||'').slice(0,5))}</span>
-            <span class="badge">${esc(t.mood || '平静')} · ${t.warmth ?? '-'}</span>
+            <span><b style="cursor:pointer" onclick="pickFilter('${esc(t.speaker_name)}')">${label}</b> · ${esc((t.time||'').slice(0,5))}</span>
+            <span class="badge">${badgeTxt}</span>
           </div>
           <div class="thought-os">「${esc(t.thought)}」</div>
-          <div class="thought-ctx">TA：${esc(t.user_said)}<br/>她：${esc(t.bot_said)}</div>
-        </div>`).join('');
+          ${ctxHtml}
+        </div>`;
+      }).join('');
     } else {
       document.getElementById('mood-badge').textContent = '待更新';
       document.getElementById('warmth-box').innerHTML = '';

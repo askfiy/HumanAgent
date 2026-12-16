@@ -89,6 +89,7 @@ class WorldEventsContext:
         self.scene_max_gap_min = scene_max_gap_min
         self._lock = asyncio.Lock()
         self._bg_rolling = False
+        self._reacting_thoughts = False
         self._state: dict[str, Any] = self._load_or_migrate_state()
 
     # ── Per-Day Storage (YYYY/MM/DD.json) + Cross-Day state.json ──
@@ -555,8 +556,51 @@ class WorldEventsContext:
 
             return evt
 
+    async def _react_to_unseen_events(self, env: dict[str, Any]) -> None:
+        """Records authentic first-person inner reactions for any newly arrived objective world events."""
+        if self._reacting_thoughts:
+            return
+        engine = env.get("engine")
+        if not engine or not hasattr(engine, "record_event_thought"):
+            return
+        self._reacting_thoughts = True
+        try:
+            today_evts = self._today_events()
+            if not today_evts:
+                return
+            watermark = float(self._state.get("last_thought_event_ts") or 0.0)
+            if watermark <= 0.0:
+                # First initialization: only react to recent events (within 30 min), skip older history
+                watermark = time.time() - 1800.0
+            unseen = [
+                e for e in today_evts
+                if float(e.get("ts") or 0.0) > watermark and str(e.get("summary") or "").strip()
+            ]
+            if not unseen:
+                if not self._state.get("last_thought_event_ts"):
+                    self._state["last_thought_event_ts"] = max(float(e.get("ts") or 0.0) for e in today_evts)
+                    self._save_state()
+                return
+            for e in unseen[:3]:
+                await engine.record_event_thought(
+                    event_summary=str(e.get("summary") or "").strip(),
+                    event_time=str(e.get("time") or "").strip(),
+                    category=str(e.get("category") or "life").strip(),
+                )
+                self._state["last_thought_event_ts"] = max(
+                    float(self._state.get("last_thought_event_ts") or 0.0),
+                    float(e.get("ts") or time.time()),
+                )
+                self._save_state()
+        except Exception as e:
+            logger.debug("React to unseen world events skipped: %r", e)
+        finally:
+            self._reacting_thoughts = False
+
     async def tick_background(self, env: dict[str, Any]) -> None:
         """Called every 30s by LifeScheduler: enforces exact 1h regular & 15m scene cadence without waiting for chat."""
+        # Always catch newly injected or rolled objective world events so her inner thought updates live
+        await self._react_to_unseen_events(env)
         if self._bg_rolling:
             return
         mem = env.get("memory")
@@ -568,6 +612,8 @@ class WorldEventsContext:
         self._bg_rolling = True
         try:
             evt = await self.roll_event_now(env, force=False, mode="auto")
+            if evt:
+                await self._react_to_unseen_events(env)
             # When a fresh world event occurs while awake, gently pull next idle wake closer (1~3m)
             # so she can organically decide whether to share it with a friend or post a Moment!
             if evt and hasattr(mem, "get_next_wake_ts") and hasattr(mem, "save_meta"):

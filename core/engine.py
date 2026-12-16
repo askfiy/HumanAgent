@@ -815,9 +815,87 @@ class HumanAgentEngine:
                     thought=str(obj.get("thought") or ""),
                     user_said=user_said,
                     bot_said=bot_said,
+                    kind="chat",
                 )
         except Exception as e:
             logger.debug("[InnerThought] skipped: %r", e)
+
+    async def record_event_thought(
+        self,
+        *,
+        event_summary: str,
+        event_time: str = "",
+        category: str = "life",
+    ) -> dict[str, Any] | None:
+        """Records the agent's authentic first-person inner reaction to an objective world event."""
+        summary = (event_summary or "").strip()
+        if not summary:
+            return None
+        try:
+            parts: list[str] = []
+            bg = (self.read_background() or "").strip()
+            if bg:
+                parts.append(bg[:240])
+            now_md = self.mem.read_now().strip() if hasattr(self.mem, "read_now") else ""
+            if now_md:
+                parts.append(now_md[:240])
+            today_sum = self.mem.read_today_summary().strip() if hasattr(self.mem, "read_today_summary") else ""
+            if today_sum:
+                parts.append(today_sum[-320:])
+            self_context = "\n\n".join(parts) or "（普通日常）"
+
+            recent_items = self.mem.get_recent_inner_thoughts(limit=6) if hasattr(self.mem, "get_recent_inner_thoughts") else []
+            recent_lines = [
+                f"- ({it.get('time', '')}) {str(it.get('thought', '')).strip()}"
+                for it in recent_items[-4:]
+                if str(it.get("thought") or "").strip()
+            ]
+            prompt = self.prompts.render(
+                "chat.event_inner_thought",
+                self_context=self_context,
+                recent_thoughts="\n".join(recent_lines) if recent_lines else "（暂无）",
+                event_time=event_time or time.strftime("%H:%M"),
+                event_summary=summary[:420],
+            )
+            if not prompt:
+                return None
+            model_name = str(getattr(self.llm, "compiler_model_name", "") or self.llm.model_name).strip()
+            extra = {"reasoning_effort": "low"} if "gpt-" in model_name.lower() else None
+            kwargs: dict[str, Any] = {
+                "model": model_name,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.78,
+                "max_tokens": 1200,
+            }
+            if extra:
+                kwargs["extra_body"] = extra
+            resp = await asyncio.wait_for(
+                self.llm.client.chat.completions.create(**kwargs),
+                timeout=25.0,
+            )
+            raw = str((resp.choices[0].message.content or "") if resp.choices else "").strip()
+            if not raw:
+                return None
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict) and obj.get("thought"):
+                mood = str(obj.get("mood") or "有感")
+                thought = str(obj.get("thought") or "").strip()
+                await self.mem.append_inner_thought(
+                    chat_id="__world_event__",
+                    speaker_name="现实见闻",
+                    mood=mood,
+                    warmth=None,
+                    thought=thought,
+                    user_said=summary,
+                    bot_said="",
+                    kind="world_event",
+                )
+                logger.info("[EventInnerThought][%s] (%s) %s", event_time or category, mood, thought)
+                return {"mood": mood, "thought": thought}
+        except Exception as e:
+            logger.debug("[EventInnerThought] skipped: %r", e)
+        return None
 
     async def _polish_speech_if_needed(self, draft: str, batch_texts: list[str], recent_bot_msgs: list[str] | None = None) -> str:
         """Minimal-edit Chinese fluency, anti-repetition & anti-AI-preachiness proofreader before sending."""

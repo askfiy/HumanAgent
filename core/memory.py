@@ -406,23 +406,25 @@ class MemorySystem:
         chat_id: str,
         speaker_name: str,
         mood: str,
-        warmth: int,
+        warmth: int | None = None,
         thought: str,
         user_said: str = "",
         bot_said: str = "",
+        kind: str = "chat",
     ) -> None:
         """Appends a real-time first-person inner thought entry to inner_thoughts.jsonl."""
         dt = now_dt()
-        rec = {
+        rec: dict[str, Any] = {
             "ts": time.time(),
             "date": dt.strftime("%Y-%m-%d"),
             "time": dt.strftime("%H:%M:%S"),
+            "kind": kind or "chat",
             "chat_id": chat_id,
             "speaker_name": speaker_name,
             "mood": (mood or "")[:16],
-            "warmth": max(0, min(100, int(warmth or 50))),
-            "thought": (thought or "").strip()[:220],
-            "user_said": (user_said or "").strip()[:120],
+            "warmth": max(0, min(100, int(warmth))) if warmth is not None else None,
+            "thought": (thought or "").strip()[:240],
+            "user_said": (user_said or "").strip()[:160],
             "bot_said": (bot_said or "").strip()[:140],
         }
         line = json.dumps(rec, ensure_ascii=False) + "\n"
