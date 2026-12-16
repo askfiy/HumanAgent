@@ -204,10 +204,10 @@ async function refresh(){
           ? `<div class="thought-ctx">事发：${esc(t.user_said)}</div>`
           : `<div class="thought-ctx">TA：${esc(t.user_said)}<br/>她：${esc(t.bot_said)}</div>`;
         return `
-        <div class="thought-item" ${isEvt ? 'style="border-left-color:#38bdf8"' : ''}>
+        <div class="thought-item" ${isEvt ? 'style="border-left-color:var(--teal);background:#f4f9f8"' : ''}>
           <div class="thought-head">
             <span><b style="cursor:pointer" onclick="pickFilter('${esc(t.speaker_name)}')">${label}</b> · ${esc((t.time||'').slice(0,5))}</span>
-            <span class="badge">${badgeTxt}</span>
+            <span class="badge" ${isEvt ? 'style="background:#e3f1ee;color:var(--teal)"' : ''}>${badgeTxt}</span>
           </div>
           <div class="thought-os">「${esc(t.thought)}」</div>
           ${ctxHtml}
@@ -254,7 +254,7 @@ async function refresh(){
           const head = sum.slice(0, 22);
           const mt = head ? evtThoughts.find(t => String(t.user_said || '').startsWith(head)) : null;
           const osHtml = mt
-            ? `<div style="margin-top:5px;padding:5px 8px;border-radius:6px;background:rgba(56,189,248,0.08);border-left:2px solid #38bdf8;font-size:12px;color:#e0f2fe;line-height:1.5">💭 <b>${esc(mt.mood || '有感')}</b>：「${esc(mt.thought)}」</div>`
+            ? `<div style="margin-top:6px;padding:6px 9px;border-radius:6px;background:#eef6f4;border-left:3px solid var(--teal);font-size:12.5px;color:var(--ink);line-height:1.55"><b style="color:var(--teal)">💭 ${esc(mt.mood || '有感')}</b>：「${esc(mt.thought)}」</div>`
             : '';
           return `<div class="evt"><span class="evt-time">[${esc(e.time)}]</span>${esc(sum)}${osHtml}</div>`;
         }).join('')
