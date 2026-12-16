@@ -409,12 +409,23 @@ class WorldEventsContext:
                 )
             else:
                 can_start_arc = len(active_arcs) < self.max_active_arcs
+                vibe_parts: list[str] = []
+                if today_sum:
+                    vibe_parts.append(today_sum[:360])
+                if mem and hasattr(mem, "get_recent_inner_thoughts"):
+                    ths = mem.get_recent_inner_thoughts(limit=4)
+                    if ths:
+                        moods = "、".join(f"{t.get('mood','')}({t.get('warmth','')})" for t in ths if t.get("mood"))
+                        if moods:
+                            vibe_parts.append(f"近期情绪基调：{moods}")
+                recent_vibe = "\n".join(vibe_parts) if vibe_parts else "（常规平静日常）"
                 prompt = self.prompts.render(
                     "world_events.daily_prompt",
                     bg_snip=bg_snip,
                     clock_line=clock_line,
                     weather_line=weather_line,
                     now_md=now_md,
+                    recent_vibe=recent_vibe,
                     signals_line=signals_line,
                     arcs_summary=arcs_summary,
                     major_status=self._major_cooldown_summary(),
