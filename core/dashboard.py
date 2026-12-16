@@ -246,9 +246,18 @@ async function refresh(){
     ).join('');
 
     const evts = (d.world_events || []).slice().reverse();
+    const evtThoughts = allThs.filter(t => t.kind === 'world_event' || t.chat_id === '__world_event__');
     document.getElementById('evt-count').textContent = evts.length + ' 条';
     document.getElementById('events-list').innerHTML = evts.length
-      ? evts.map(e=>`<div class="evt"><span class="evt-time">[${esc(e.time)}]</span>${esc(e.summary)}</div>`).join('')
+      ? evts.map(e=>{
+          const sum = String(e.summary || '');
+          const head = sum.slice(0, 22);
+          const mt = head ? evtThoughts.find(t => String(t.user_said || '').startsWith(head)) : null;
+          const osHtml = mt
+            ? `<div style="margin-top:5px;padding:5px 8px;border-radius:6px;background:rgba(56,189,248,0.08);border-left:2px solid #38bdf8;font-size:12px;color:#e0f2fe;line-height:1.5">💭 <b>${esc(mt.mood || '有感')}</b>：「${esc(mt.thought)}」</div>`
+            : '';
+          return `<div class="evt"><span class="evt-time">[${esc(e.time)}]</span>${esc(sum)}${osHtml}</div>`;
+        }).join('')
       : '<div class="empty">今日暂无世界事件</div>';
   }catch(e){}
 }
@@ -337,7 +346,7 @@ class MindDashboardServer:
             "outfit": self.outfit_getter() if self.outfit_getter else "",
             "now_md": self.mem.read_now(),
             "today_summary": self.mem.read_today_summary(),
-            "inner_thoughts": self.mem.get_recent_inner_thoughts(limit=25),
+            "inner_thoughts": self.mem.get_recent_inner_thoughts(limit=40),
             "diaries": self.mem.list_diaries(limit=30),
             "people": people,
             "chat_summaries": chat_summaries,
