@@ -342,7 +342,8 @@ class WalletAction:
         "查看自己的实时钱包余额和近期账单流水，或在自己决定花钱/转账/收款时记一笔账。"
         "想核对零钱、银行卡余额、今天花了多少钱，或自己买咖啡/外卖/送东西付完款后调用。"
     )
-    parameters: dict[str, Any] = {
+    scopes: tuple[str, ...] = ("chat", "idle")
+    input_schema: dict[str, Any] = {
         "type": "object",
         "properties": {
             "mode": {
@@ -374,7 +375,10 @@ class WalletAction:
     def __init__(self, store: WalletStore) -> None:
         self.store = store
 
-    async def execute(self, args: dict[str, Any], env: dict[str, Any]) -> ActionResult:
+    def is_available(self) -> bool:
+        return True
+
+    async def run(self, args: dict[str, Any], env: dict[str, Any]) -> ActionResult:
         mode = str(args.get("mode") or "view").strip().lower()
         if mode in ("spend", "income"):
             amt = round(abs(float(args.get("amount") or 0.0)), 2)
