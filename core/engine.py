@@ -550,8 +550,9 @@ class HumanAgentEngine:
                 img_hint=img_hint,
             )
 
-            # Build continuous recent conversation timeline (56 turns + per-chat objective summaries prevent mid-day amnesia)
-            short_msgs = self.mem.get_short_messages(chat_id, limit=56)
+            # Build clean 22-turn verbatim window (older context is covered by objective summaries + BM25 pre-recall,
+            # keeping the verbatim window lean prevents self-reinforcing AI phrasing drift!)
+            short_msgs = self.mem.get_short_messages(chat_id, limit=22)
             new_start = max(0, len(short_msgs) - len(snapshot))
             lines: list[str] = []
             prev_ts = 0.0
@@ -564,7 +565,7 @@ class HumanAgentEngine:
                 mark = "【刚发】" if idx >= new_start else ""
                 lines.append(f"{mark}[{who}]: {m.get('text', '')}")
 
-            # Bridge earlier objective chat summaries + zero-latency BM25 pre-recall right above the 56 verbatim turns!
+            # Bridge earlier objective chat summaries + zero-latency BM25 pre-recall right above the 22 verbatim turns!
             prior_sum = self.mem.format_chat_summaries(chat_id, limit=20, max_chars=2400)
             prior_summary_block = (
                 f"【更早聊过的前情客观摘要（紧接在下面聊天记录之前，事实均已发生、直接记在脑子里即可）】\n{prior_sum}\n\n"
@@ -584,11 +585,13 @@ class HumanAgentEngine:
                 if auto_hits
                 else ""
             )
+            rhythm_hint, target_max_lines = self._sample_reply_rhythm(batch_texts, is_group=is_group)
             user_text = self.prompts.render(
                 "chat.user_prompt",
                 prior_summary_block=prior_summary_block,
                 auto_recall_block=auto_recall_block,
                 history_lines="\n".join(lines),
+                rhythm_hint=rhythm_hint,
             )
             run_input: Any = (
                 [{"role": "user", "content": [{"type": "input_text", "text": user_text}, {"type": "input_image", "image_url": active_img}]}]
@@ -670,8 +673,14 @@ class HumanAgentEngine:
                     str(m.get("text") or "")
                     for m in short_msgs
                     if m.get("role") == "assistant" and str(m.get("text") or "").strip()
-                ][-5:]
-                raw_out = await self._polish_speech_if_needed(raw_out, batch_texts, recent_bot_msgs)
+                ][-6:]
+                raw_out = await self._polish_speech_if_needed(
+                    raw_out,
+                    batch_texts,
+                    recent_bot_msgs,
+                    rhythm_hint=rhythm_hint,
+                    max_lines=target_max_lines,
+                )
 
             bubbles = split_bubbles(raw_out)
             if self.channel:
@@ -897,18 +906,54 @@ class HumanAgentEngine:
             logger.debug("[EventInnerThought] skipped: %r", e)
         return None
 
-    async def _polish_speech_if_needed(self, draft: str, batch_texts: list[str], recent_bot_msgs: list[str] | None = None) -> str:
-        """Minimal-edit Chinese fluency, anti-repetition & anti-AI-preachiness proofreader before sending."""
-        cleaned_draft = "\n".join(clean_speech(ln) for ln in (draft or "").splitlines() if clean_speech(ln))
-        # Skip short punchy replies (<14 chars) so fast 1-liners stay zero-latency and untouched
-        if len(cleaned_draft) < 14:
+    @staticmethod
+    def _sample_reply_rhythm(batch_texts: list[str], *, is_group: bool = False) -> tuple[str, int]:
+        """Samples a natural human IM reply cadence to break robotic 3-sentence AI uniformity."""
+        joined = " ".join(t.strip() for t in (batch_texts or []) if t.strip())
+        ulen = len(joined)
+        r = random.random()
+        if is_group:
+            if r < 0.55:
+                return "只回 1 句很短的碎话（4~14 字），说完就停，不解释不铺垫", 1
+            if r < 0.90:
+                return "随手回 1~2 句简短大白话，不写比喻点评和收尾交代", 2
+            return "轻快回 2 句自然口语，绝不凑三段论", 2
+        if ulen >= 45:
+            if r < 0.25:
+                return "只回 1 句直接到点上的短话（6~18 字），不铺垫不总结", 1
+            if r < 0.80:
+                return "随手回 1~2 句短话，有话直说，不写工整对比或售后交代", 2
+            return "自然聊 2~3 句口语碎话，随性松弛，绝不写总结收尾", 3
+        if r < 0.42:
+            return "只回 1 句很短的碎话（4~14 字），随手敲完就停，绝不补第二句或收尾交代", 1
+        if r < 0.78:
+            return "随手回 1~2 句短话（每句 6~18 字），有话直说，不写比喻点评和售后交代", 2
+        if r < 0.94:
+            return "轻快回 2 句自然碎话，像拿手机随手打字，绝不凑工整三段论", 2
+        return "稍微展开说 2~3 句自然口语，依然保持松弛随性，绝不写总结或复读日程", 3
+
+    async def _polish_speech_if_needed(
+        self,
+        draft: str,
+        batch_texts: list[str],
+        recent_bot_msgs: list[str] | None = None,
+        *,
+        rhythm_hint: str = "",
+        max_lines: int = 2,
+    ) -> str:
+        """Stage-2 Think->Speak WeChat Realizer: compresses AI essays into natural short human IM bubbles."""
+        draft_lines = [clean_speech(ln) for ln in (draft or "").splitlines() if clean_speech(ln)]
+        cleaned_draft = "\n".join(draft_lines)
+        # Fast-pass genuinely short 1-liners (<12 chars) with zero extra latency
+        if len(cleaned_draft) < 12 and len(draft_lines) <= max(1, max_lines):
             return draft
         recent_user = "\n".join(f"- {t[:120]}" for t in (batch_texts or [])[-3:] if t.strip()) or "（无）"
-        recent_bot = "\n".join(f"- {t[:100]}" for t in (recent_bot_msgs or [])[-5:] if t.strip()) or "（无）"
+        recent_bot = "\n".join(f"- {t[:100]}" for t in (recent_bot_msgs or [])[-6:] if t.strip()) or "（无）"
         prompt = self.prompts.render(
             "chat.speech_check",
             recent_bot=recent_bot,
             recent_user=recent_user,
+            rhythm_hint=rhythm_hint or "随手回 1~2 句短话，简短直接",
             draft=cleaned_draft,
         )
         if not prompt:
@@ -919,8 +964,8 @@ class HumanAgentEngine:
             kwargs: dict[str, Any] = {
                 "model": model_name,
                 "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.15,
-                "max_tokens": 1200,
+                "temperature": 0.45,
+                "max_tokens": 900,
             }
             if extra:
                 kwargs["extra_body"] = extra
