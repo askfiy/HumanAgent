@@ -58,6 +58,7 @@ actions:
   - add_friend
   - send_meme
   - web_search
+  - check_wallet
 
 # Native MCP servers (stdio or http) — drop any standard MCP server here to plug in automatically
 mcp_servers: []

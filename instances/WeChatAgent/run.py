@@ -34,6 +34,7 @@ from contexts.clock_cn import ClockCnContext
 from contexts.daily_meals import DailyMealContext, DailyMealStore
 from contexts.moments_ctx import MomentNotificationWatcher, WeChatMomentsContext
 from contexts.real_world_signals import RealWorldSignalsContext
+from contexts.wallet import WalletAction, WalletContext, WalletStore
 from contexts.weather_hz import HangzhouWeatherContext
 from contexts.world_events import WorldEventsContext
 from providers import LocalHttpVoiceProvider, ZImageTurboProvider
@@ -118,6 +119,9 @@ def build_runtime(
     if "real_world_signals" in enabled_ctx:
         signals_ctx = RealWorldSignalsContext(prompts=prompts)
         engine.register_context(signals_ctx)
+    wallet_store = WalletStore(INSTANCE_DIR / "data" / "wallet.json", prompts=prompts)
+    engine.register_context(WalletContext(wallet_store))
+
     if "world_events" in enabled_ctx:
         engine.register_context(
             WorldEventsContext(
@@ -127,6 +131,7 @@ def build_runtime(
                 clock_ctx=clock_ctx,
                 weather_ctx=weather_ctx,
                 signals_ctx=signals_ctx,
+                wallet_store=wallet_store,
             )
         )
 
@@ -156,6 +161,7 @@ def build_runtime(
         "add_friend": AddFriendAction(),
         "send_meme": meme_action,
         "web_search": WebSearchAction(),
+        "check_wallet": WalletAction(wallet_store),
     }
     for name, act in action_pool.items():
         if name in enabled_act:
@@ -178,15 +184,17 @@ def build_runtime(
         if not cli_mode
         else None
     )
-    return engine, scheduler, weather_ctx, moment_watcher, outfit_store, meal_store, clock_ctx, int(cfg.get("dashboard_port") or 0)
+    return engine, scheduler, weather_ctx, moment_watcher, outfit_store, meal_store, wallet_store, clock_ctx, int(cfg.get("dashboard_port") or 0)
 
 
 async def amain(args: argparse.Namespace) -> None:
-    engine, scheduler, weather_ctx, moment_watcher, outfit_store, meal_store, clock_ctx, dash_port = build_runtime(
+    engine, scheduler, weather_ctx, moment_watcher, outfit_store, meal_store, wallet_store, clock_ctx, dash_port = build_runtime(
         INSTANCE_DIR / "config.yaml", cli_mode=args.cli
     )
 
-    # Warm up live Hangzhou weather + dynamic weather-aware daily outfit & meal plan on boot
+    # Warm up live Hangzhou weather + dynamic weather-aware daily outfit, meal plan & recurring wallet items
+    await wallet_store.check_monthly_recurring()
+    logger.info("Wallet status: %s", wallet_store.format_brief())
     await weather_ctx.refresh()
     wx_line = await weather_ctx.get_text({})
     logger.info("Startup weather: %s", wx_line)
@@ -231,6 +239,7 @@ async def amain(args: argparse.Namespace) -> None:
                     world_events_dir=INSTANCE_DIR / "data" / "world_events",
                     outfit_getter=outfit_store.get_today_outfit,
                     meals_getter=meal_store.get_today_meals_summary,
+                    wallet_getter=wallet_store.get_snapshot,
                 )
                 if dash_port > 0
                 else None

@@ -54,6 +54,7 @@ class WorldEventsContext:
         clock_ctx: Any = None,
         weather_ctx: Any = None,
         signals_ctx: Any = None,
+        wallet_store: Any = None,
         max_per_day: int = 16,
         max_scene_per_day: int = 24,
         max_active_arcs: int = 3,
@@ -79,6 +80,7 @@ class WorldEventsContext:
         self.clock_ctx = clock_ctx
         self.weather_ctx = weather_ctx
         self.signals_ctx = signals_ctx
+        self.wallet_store = wallet_store
         self.max_per_day = max_per_day
         self.max_scene_per_day = max_scene_per_day
         self.max_active_arcs = max_active_arcs
@@ -581,22 +583,40 @@ class WorldEventsContext:
                     self._state["last_thought_event_ts"] = max(float(e.get("ts") or 0.0) for e in today_evts)
                     self._save_state()
                 return
+            if self.wallet_store and hasattr(self.wallet_store, "check_monthly_recurring"):
+                await self.wallet_store.check_monthly_recurring()
             for e in unseen[:3]:
+                tx_label = ""
+                if self.wallet_store and hasattr(self.wallet_store, "settle_world_event"):
+                    tx = await self.wallet_store.settle_world_event(
+                        event_summary=str(e.get("summary") or "").strip(),
+                        event_date=str(e.get("date") or today_str()),
+                        event_time=str(e.get("time") or "").strip(),
+                        llm=env.get("llm"),
+                    )
+                    if isinstance(tx, dict) and tx.get("delta"):
+                        d_val = float(tx["delta"])
+                        sign = "+" if d_val >= 0 else "-"
+                        tx_label = f"{sign}¥{abs(d_val):,.2f} · {tx.get('title', '')}"
                 res = await engine.record_event_thought(
                     event_summary=str(e.get("summary") or "").strip(),
                     event_time=str(e.get("time") or "").strip(),
                     category=str(e.get("category") or "life").strip(),
                 )
-                if isinstance(res, dict) and res.get("thought"):
+                if (isinstance(res, dict) and res.get("thought")) or tx_label:
                     # Persist directly onto the event record in YYYY/MM/DD.json so the world timeline keeps it permanently
                     td = str(e.get("date") or today_str())
                     day_evts = self._load_day_events(td)
                     changed = False
                     for item in day_evts:
                         if item.get("ts") == e.get("ts") or (item.get("time") == e.get("time") and item.get("summary") == e.get("summary")):
-                            item["inner_mood"] = str(res.get("mood") or "有感")
-                            item["inner_thought"] = str(res.get("thought") or "").strip()
-                            changed = True
+                            if isinstance(res, dict) and res.get("thought"):
+                                item["inner_mood"] = str(res.get("mood") or "有感")
+                                item["inner_thought"] = str(res.get("thought") or "").strip()
+                                changed = True
+                            if tx_label:
+                                item["wallet_tx"] = tx_label
+                                changed = True
                             break
                     if changed:
                         self._save_day_events(td, day_evts)

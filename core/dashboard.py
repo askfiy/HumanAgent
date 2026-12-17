@@ -79,6 +79,7 @@ _HTML_PAGE = r"""<!doctype html>
   <div class="brand"><span class="dot"></span><span id="title">实时内心看板</span></div>
   <div class="filter-bar" id="global-tabs"></div>
   <div class="meta-bar">
+    <span id="wallet-pill" style="display:none;background:#fdf6ec;border:1px solid #f0dfc4;color:#9a5b13;padding:2px 8px;border-radius:999px;font-weight:500;"></span>
     <span id="outfit"></span>
     <span id="clock">同步中...</span>
   </div>
@@ -117,6 +118,10 @@ _HTML_PAGE = r"""<!doctype html>
       <div class="scroll" id="mid-now" style="display:none;">
         <div id="meals-wrap" style="display:none;margin-bottom:8px;padding:6px 9px;border-radius:8px;background:#faf7f1;border:1px solid var(--line);font-size:12px;color:var(--ink);">
           <b style="color:var(--teal);">🍱 今日吃食计划：</b><span id="meals-txt"></span>
+        </div>
+        <div id="wallet-wrap" style="display:none;margin-bottom:8px;padding:7px 10px;border-radius:8px;background:#fdf9f2;border:1px solid #ecdcc4;font-size:12px;color:var(--ink);line-height:1.55;">
+          <div style="font-weight:600;color:#9a5b13;margin-bottom:3px;" id="wallet-head">💰 我的钱包</div>
+          <div id="wallet-ledger" style="font-size:11.5px;color:var(--muted);"></div>
         </div>
         <div class="sub-label">now.md</div>
         <pre class="md" id="now-md">加载中...</pre>
@@ -171,6 +176,29 @@ async function refresh(){
       document.getElementById('meals-txt').textContent = d.meals;
     } else {
       mealsWrap.style.display = 'none';
+    }
+    const wPill = document.getElementById('wallet-pill');
+    const wWrap = document.getElementById('wallet-wrap');
+    const w = d.wallet || null;
+    if (w && w.wechat_balance != null) {
+      const fmt = n => Number(n || 0).toLocaleString('zh-CN', {minimumFractionDigits:2, maximumFractionDigits:2});
+      wPill.style.display = '';
+      wPill.textContent = `💰 零钱 ¥${fmt(w.wechat_balance)} · 存款 ¥${fmt(w.bank_personal)}`;
+      wWrap.style.display = '';
+      const resTxt = (w.bank_reserve > 0) ? ` ｜ 未动备用金 ¥${fmt(w.bank_reserve)}` : '';
+      document.getElementById('wallet-head').textContent =
+        `💰 零钱 ¥${fmt(w.wechat_balance)} ｜ 招行自存 ¥${fmt(w.bank_personal)}${resTxt} ｜ 今日花销 ¥${fmt(w.today_spent)}`;
+      const rows = (w.ledger || []).slice().reverse().slice(0, 5);
+      document.getElementById('wallet-ledger').innerHTML = rows.length
+        ? rows.map(r => {
+            const sign = (r.delta >= 0) ? '+' : '-';
+            const col = (r.delta >= 0) ? 'var(--teal)' : 'var(--accent)';
+            return `<div>[${esc((r.date||'').slice(5))} ${esc(r.time||'')}] <b style="color:${col}">${sign}¥${fmt(Math.abs(r.delta))}</b> ${esc(r.title||'')}</div>`;
+          }).join('')
+        : '暂无流水';
+    } else {
+      wPill.style.display = 'none';
+      wWrap.style.display = 'none';
     }
     document.getElementById('clock').textContent = (d.updated_at || '').slice(11);
     document.getElementById('now-md').textContent = d.now_md || '暂无';
@@ -254,10 +282,13 @@ async function refresh(){
             const mt = head ? evtThoughts.find(t => String(t.user_said || '').startsWith(head)) : null;
             if (mt) { mood = mt.mood || '有感'; thought = mt.thought || ''; }
           }
+          const txHtml = e.wallet_tx
+            ? `<div style="margin-top:4px;"><span style="display:inline-block;padding:1px 7px;border-radius:999px;background:#fdf6ec;border:1px solid #efd9b8;color:#9a5b13;font-size:11.5px;font-weight:500;">💳 ${esc(e.wallet_tx)}</span></div>`
+            : '';
           const osHtml = thought
             ? `<div style="margin-top:6px;padding:6px 9px;border-radius:6px;background:#eef6f4;border-left:3px solid var(--teal);font-size:12.5px;color:var(--ink);line-height:1.55"><b style="color:var(--teal)">💭 ${esc(mood || '有感')}</b>：「${esc(thought)}」</div>`
             : '';
-          return `<div class="evt"><span class="evt-time">[${esc(e.time)}]</span>${esc(sum)}${osHtml}</div>`;
+          return `<div class="evt"><span class="evt-time">[${esc(e.time)}]</span>${esc(sum)}${txHtml}${osHtml}</div>`;
         }).join('')
       : '<div class="empty">今日暂无世界事件</div>';
   }catch(e){}
@@ -284,6 +315,7 @@ class MindDashboardServer:
         world_events_dir: Path | None = None,
         outfit_getter: Callable[[], str] | None = None,
         meals_getter: Callable[[], str] | None = None,
+        wallet_getter: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.mem = memory
         self.self_name = self_name
@@ -292,6 +324,7 @@ class MindDashboardServer:
         self.world_events_dir = Path(world_events_dir) if world_events_dir else None
         self.outfit_getter = outfit_getter
         self.meals_getter = meals_getter
+        self.wallet_getter = wallet_getter
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -348,6 +381,7 @@ class MindDashboardServer:
             "updated_at": now_dt().strftime("%Y-%m-%d %H:%M:%S"),
             "outfit": self.outfit_getter() if self.outfit_getter else "",
             "meals": self.meals_getter() if self.meals_getter else "",
+            "wallet": self.wallet_getter() if self.wallet_getter else None,
             "now_md": self.mem.read_now(),
             "today_summary": self.mem.read_today_summary(),
             "inner_thoughts": self.mem.get_recent_inner_thoughts(limit=40),
