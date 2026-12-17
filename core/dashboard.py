@@ -183,7 +183,9 @@ async function refresh(){
     if (w && w.wechat_balance != null) {
       const fmt = n => Number(n || 0).toLocaleString('zh-CN', {minimumFractionDigits:2, maximumFractionDigits:2});
       wPill.style.display = '';
-      wPill.textContent = `💰 零钱 ¥${fmt(w.wechat_balance)} · 存款 ¥${fmt(w.bank_personal)}`;
+      wPill.textContent = (w.bank_reserve > 0)
+        ? `💰 零钱 ¥${fmt(w.wechat_balance)} · 银行卡 ¥${fmt(w.card_8421_total)}（含备用金 ¥${fmt(w.bank_reserve)}）`
+        : `💰 零钱 ¥${fmt(w.wechat_balance)} · 存款 ¥${fmt(w.bank_personal)}`;
       wWrap.style.display = '';
       const resTxt = (w.bank_reserve > 0) ? ` ｜ 未动备用金 ¥${fmt(w.bank_reserve)}` : '';
       document.getElementById('wallet-head').textContent =
