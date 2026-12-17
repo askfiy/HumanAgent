@@ -31,6 +31,7 @@ from actions.web_search import WebSearchAction
 from channels.cli import CLIChannel
 from channels.wechat_v4 import WeChatV4Channel
 from contexts.clock_cn import ClockCnContext
+from contexts.daily_meals import DailyMealContext, DailyMealStore
 from contexts.moments_ctx import MomentNotificationWatcher, WeChatMomentsContext
 from contexts.real_world_signals import RealWorldSignalsContext
 from contexts.weather_hz import HangzhouWeatherContext
@@ -129,10 +130,12 @@ def build_runtime(
             )
         )
 
-    # 4. External Pluggable Actions + Dynamic Weather-Aware Daily Outfit Context
+    # 4. External Pluggable Actions + Dynamic Weather-Aware Daily Outfit & Daily Meals Context
     enabled_act = set(cfg.get("actions") or [])
     outfit_store = DailyOutfitStore(INSTANCE_DIR / "data" / "today_outfit.json", prompts=prompts)
     engine.register_context(DailyOutfitContext(outfit_store, weather_ctx=weather_ctx, clock_ctx=clock_ctx))
+    meal_store = DailyMealStore(INSTANCE_DIR / "data" / "today_meals.json", prompts=prompts)
+    engine.register_context(DailyMealContext(meal_store, weather_ctx=weather_ctx, clock_ctx=clock_ctx))
 
     photo_action = TakePhotoAction(
         provider=image_provider,
@@ -175,15 +178,15 @@ def build_runtime(
         if not cli_mode
         else None
     )
-    return engine, scheduler, weather_ctx, moment_watcher, outfit_store, clock_ctx, int(cfg.get("dashboard_port") or 0)
+    return engine, scheduler, weather_ctx, moment_watcher, outfit_store, meal_store, clock_ctx, int(cfg.get("dashboard_port") or 0)
 
 
 async def amain(args: argparse.Namespace) -> None:
-    engine, scheduler, weather_ctx, moment_watcher, outfit_store, clock_ctx, dash_port = build_runtime(
+    engine, scheduler, weather_ctx, moment_watcher, outfit_store, meal_store, clock_ctx, dash_port = build_runtime(
         INSTANCE_DIR / "config.yaml", cli_mode=args.cli
     )
 
-    # Warm up live Hangzhou weather + dynamic weather-aware daily outfit on boot
+    # Warm up live Hangzhou weather + dynamic weather-aware daily outfit & meal plan on boot
     await weather_ctx.refresh()
     wx_line = await weather_ctx.get_text({})
     logger.info("Startup weather: %s", wx_line)
@@ -194,6 +197,13 @@ async def amain(args: argparse.Namespace) -> None:
         persona_text=engine.read_background(),
     )
     logger.info("Today's outfit: %s", outfit_line)
+    meals_line = await meal_store.ensure_today_meals(
+        llm=engine.llm,
+        weather_ctx=weather_ctx,
+        clock_ctx=clock_ctx,
+        persona_text=engine.read_background(),
+    )
+    logger.info("Today's meals: %s", meals_line)
 
     await engine.start_mcp_servers()
     if not args.compile_now and not args.idle_once:
@@ -220,6 +230,7 @@ async def amain(args: argparse.Namespace) -> None:
                     port=dash_port,
                     world_events_dir=INSTANCE_DIR / "data" / "world_events",
                     outfit_getter=outfit_store.get_today_outfit,
+                    meals_getter=meal_store.get_today_meals_summary,
                 )
                 if dash_port > 0
                 else None

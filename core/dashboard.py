@@ -115,6 +115,9 @@ _HTML_PAGE = r"""<!doctype html>
         <pre class="md" id="diary-md" style="line-height:1.75;color:#2c2925;">今晚 23:35 自动写下第一篇睡前日记...</pre>
       </div>
       <div class="scroll" id="mid-now" style="display:none;">
+        <div id="meals-wrap" style="display:none;margin-bottom:8px;padding:6px 9px;border-radius:8px;background:#faf7f1;border:1px solid var(--line);font-size:12px;color:var(--ink);">
+          <b style="color:var(--teal);">🍱 今日吃食计划：</b><span id="meals-txt"></span>
+        </div>
         <div class="sub-label">now.md</div>
         <pre class="md" id="now-md">加载中...</pre>
         <hr class="divider" />
@@ -162,6 +165,13 @@ async function refresh(){
     const d = await r.json();
     document.getElementById('title').textContent = (d.self_name || 'Agent') + ' · 实时内心看板';
     document.getElementById('outfit').textContent = d.outfit ? ('穿搭：' + d.outfit) : '';
+    const mealsWrap = document.getElementById('meals-wrap');
+    if (d.meals) {
+      mealsWrap.style.display = '';
+      document.getElementById('meals-txt').textContent = d.meals;
+    } else {
+      mealsWrap.style.display = 'none';
+    }
     document.getElementById('clock').textContent = (d.updated_at || '').slice(11);
     document.getElementById('now-md').textContent = d.now_md || '暂无';
     document.getElementById('today-md').textContent = d.today_summary || '暂无';
@@ -273,6 +283,7 @@ class MindDashboardServer:
         port: int = 18088,
         world_events_dir: Path | None = None,
         outfit_getter: Callable[[], str] | None = None,
+        meals_getter: Callable[[], str] | None = None,
     ) -> None:
         self.mem = memory
         self.self_name = self_name
@@ -280,6 +291,7 @@ class MindDashboardServer:
         self.port = int(port)
         self.world_events_dir = Path(world_events_dir) if world_events_dir else None
         self.outfit_getter = outfit_getter
+        self.meals_getter = meals_getter
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -335,6 +347,7 @@ class MindDashboardServer:
             "self_name": self.self_name,
             "updated_at": now_dt().strftime("%Y-%m-%d %H:%M:%S"),
             "outfit": self.outfit_getter() if self.outfit_getter else "",
+            "meals": self.meals_getter() if self.meals_getter else "",
             "now_md": self.mem.read_now(),
             "today_summary": self.mem.read_today_summary(),
             "inner_thoughts": self.mem.get_recent_inner_thoughts(limit=40),
