@@ -16,7 +16,7 @@ from typing import Any
 
 from core.memory import today_str
 from core.prompts import PromptStore
-from core.utils import clean_speech
+from core.engine import clean_speech
 
 logger = logging.getLogger("wechat_agent.context.daily_meals")
 
