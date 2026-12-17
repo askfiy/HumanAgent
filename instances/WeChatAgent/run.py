@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import secrets
 import sys
 from pathlib import Path
 
@@ -184,11 +185,24 @@ def build_runtime(
         if not cli_mode
         else None
     )
-    return engine, scheduler, weather_ctx, moment_watcher, outfit_store, meal_store, wallet_store, clock_ctx, int(cfg.get("dashboard_port") or 0)
+    dash_host = str(cfg.get("dashboard_host") or "127.0.0.1").strip()
+    dash_port = int(cfg.get("dashboard_port") or 0)
+    return engine, scheduler, weather_ctx, moment_watcher, outfit_store, meal_store, wallet_store, clock_ctx, dash_host, dash_port
+
+
+def _load_or_create_dashboard_token(path: Path) -> str:
+    if path.exists():
+        tok = path.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    tok = secrets.token_urlsafe(9)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(tok + "\n", encoding="utf-8")
+    return tok
 
 
 async def amain(args: argparse.Namespace) -> None:
-    engine, scheduler, weather_ctx, moment_watcher, outfit_store, meal_store, wallet_store, clock_ctx, dash_port = build_runtime(
+    engine, scheduler, weather_ctx, moment_watcher, outfit_store, meal_store, wallet_store, clock_ctx, dash_host, dash_port = build_runtime(
         INSTANCE_DIR / "config.yaml", cli_mode=args.cli
     )
 
@@ -231,15 +245,18 @@ async def amain(args: argparse.Namespace) -> None:
             await engine.channel.start(engine.on_inbound_event)
         else:
             assert engine.channel is not None
+            dash_token = _load_or_create_dashboard_token(INSTANCE_DIR / "data" / "dashboard_token.txt")
             dashboard = (
                 MindDashboardServer(
                     memory=engine.mem,
                     self_name=engine.self_display_name,
+                    host=dash_host,
                     port=dash_port,
                     world_events_dir=INSTANCE_DIR / "data" / "world_events",
                     outfit_getter=outfit_store.get_today_outfit,
                     meals_getter=meal_store.get_today_meals_summary,
                     wallet_getter=wallet_store.get_snapshot,
+                    access_token=dash_token,
                 )
                 if dash_port > 0
                 else None

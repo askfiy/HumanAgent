@@ -8,12 +8,15 @@ Serves a sleek auto-refreshing local web UI on `127.0.0.1:<port>` displaying:
 """
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import threading
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qs, urlsplit
 
 from .memory import MemorySystem, now_dt, today_str
 
@@ -69,7 +72,10 @@ _HTML_PAGE = r"""<!doctype html>
   .empty { color: var(--muted); font-size: 12.5px; padding: 6px 0; }
   @media (max-width: 1024px) {
     body { height: auto; overflow: auto; }
-    main { grid-template-columns: 1fr; }
+    header { flex-wrap: wrap; padding: 8px 12px; gap: 6px; }
+    .filter-bar { max-width: 100%; width: 100%; order: 3; }
+    .meta-bar { flex-wrap: wrap; white-space: normal; font-size: 11px; gap: 6px; max-width: 100%; }
+    main { grid-template-columns: 1fr; padding: 10px 10px; }
     .card { max-height: 460px; }
   }
 </style>
@@ -318,6 +324,7 @@ class MindDashboardServer:
         outfit_getter: Callable[[], str] | None = None,
         meals_getter: Callable[[], str] | None = None,
         wallet_getter: Callable[[], dict[str, Any]] | None = None,
+        access_token: str = "",
     ) -> None:
         self.mem = memory
         self.self_name = self_name
@@ -327,6 +334,7 @@ class MindDashboardServer:
         self.outfit_getter = outfit_getter
         self.meals_getter = meals_getter
         self.wallet_getter = wallet_getter
+        self.access_token = (access_token or "").strip()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -403,8 +411,76 @@ class MindDashboardServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return  # Keep console clean
 
+            def _is_authorized(self, query_token: str) -> bool:
+                if not parent.access_token:
+                    return True
+                client_ip = str((self.client_address or ("", 0))[0] or "")
+                is_local_direct = (
+                    client_ip in ("127.0.0.1", "::1")
+                    and not self.headers.get("Cf-Connecting-Ip")
+                    and not self.headers.get("X-Forwarded-For")
+                )
+                if is_local_direct:
+                    return True
+                if query_token and hmac.compare_digest(query_token, parent.access_token):
+                    return True
+                hdr_tok = str(self.headers.get("X-Dashboard-Token") or "").strip()
+                if hdr_tok and hmac.compare_digest(hdr_tok, parent.access_token):
+                    return True
+                raw_cookie = self.headers.get("Cookie") or ""
+                if raw_cookie:
+                    c = SimpleCookie()
+                    try:
+                        c.load(raw_cookie)
+                        m = c.get("ha_dash_token")
+                        if m and hmac.compare_digest(str(m.value), parent.access_token):
+                            return True
+                    except Exception:
+                        pass
+                return False
+
             def do_GET(self) -> None:  # noqa: N802
-                path = (self.path or "/").split("?", 1)[0]
+                parsed = urlsplit(self.path or "/")
+                path = parsed.path or "/"
+                qs = parse_qs(parsed.query or "")
+                q_tok = str((qs.get("token") or [""])[0]).strip()
+
+                # If remote caller passes valid ?token=..., persist HttpOnly cookie (30 days) and clean redirect
+                if parent.access_token and q_tok and hmac.compare_digest(q_tok, parent.access_token) and path in ("/", "/index.html"):
+                    self.send_response(302)
+                    self.send_header("Set-Cookie", f"ha_dash_token={parent.access_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000")
+                    self.send_header("Location", "/")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    return
+
+                if not self._is_authorized(q_tok):
+                    if path == "/api/state":
+                        self.send_response(401)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.end_headers()
+                        self.wfile.write(b'{"error":"unauthorized"}')
+                        return
+                    auth_html = (
+                        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/>'
+                        '<meta name="viewport" content="width=device-width,initial-scale=1"/>'
+                        '<title>实时内心看板 · 验证</title>'
+                        '<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f5f3ef;font-family:-apple-system,"PingFang SC",sans-serif;color:#22201d}'
+                        '.box{background:#fff;border:1px solid #e6e0d6;border-radius:14px;padding:24px 22px;width:min(340px,90vw);box-shadow:0 4px 18px rgba(0,0,0,.05)}'
+                        'h3{margin:0 0 12px;font-size:16px}input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #d9d2c7;border-radius:9px;font-size:14px;margin-bottom:12px}'
+                        'button{width:100%;padding:10px;border:0;border-radius:9px;background:#22201d;color:#fff;font-size:14px;cursor:pointer}</style></head>'
+                        '<body><form class="box" method="GET" action="/"><h3>🔒 请输入看板访问口令</h3>'
+                        '<input type="password" name="token" placeholder="访问口令" autofocus required/>'
+                        '<button type="submit">进入实时内心看板</button></form></body></html>'
+                    ).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(auth_html)))
+                    self.end_headers()
+                    self.wfile.write(auth_html)
+                    return
+
                 if path == "/api/state":
                     body = json.dumps(parent._build_state(), ensure_ascii=False).encode("utf-8")
                     self.send_response(200)
@@ -418,6 +494,7 @@ class MindDashboardServer:
                     body = _HTML_PAGE.encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
