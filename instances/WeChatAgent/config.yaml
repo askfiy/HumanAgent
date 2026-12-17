@@ -19,9 +19,9 @@ location:
 llm:
   provider: openai_compat
   base_url: https://qianfan.baidubce.com/v2/tokenplan/personal
-  model: deepseek-v4.1-flash-1017
-  vision_model: deepseek-v4.1-flash-1017
-  compiler_model: deepseek-v4.1-flash-1017
+  model: deepseek-v4.1-flash-1214
+  vision_model: deepseek-v4.1-flash-1214
+  compiler_model: deepseek-v4.1-flash-1214
   fallback_model: glm-5.4
   secrets_file: data/llm_secrets.json
   timeout_sec: 55
