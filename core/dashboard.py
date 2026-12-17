@@ -70,13 +70,32 @@ _HTML_PAGE = r"""<!doctype html>
   .evt-time { font-weight: 600; color: var(--accent); margin-right: 5px; font-size: 11.5px; }
   .arc { background: #f4f8f7; border: 1px solid #d9eae5; border-radius: 8px; padding: 7px 10px; margin-bottom: 7px; font-size: 12px; }
   .empty { color: var(--muted); font-size: 12.5px; padding: 6px 0; }
+  .mobile-nav { display: none; }
   @media (max-width: 1024px) {
-    body { height: auto; overflow: auto; }
-    header { flex-wrap: wrap; padding: 8px 12px; gap: 6px; }
-    .filter-bar { max-width: 100%; width: 100%; order: 3; }
-    .meta-bar { flex-wrap: wrap; white-space: normal; font-size: 11px; gap: 6px; max-width: 100%; }
-    main { grid-template-columns: 1fr; padding: 10px 10px; }
-    .card { max-height: 460px; }
+    html, body { height: auto; min-height: 100dvh; overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+    body { display: block; padding-bottom: 66px; }
+    header { position: sticky; top: 0; z-index: 20; flex-wrap: wrap; padding: 8px 12px; gap: 6px; min-height: auto; }
+    .brand { font-size: 14px; }
+    .filter-bar { max-width: 100%; width: 100%; order: 3; -webkit-overflow-scrolling: touch; }
+    .meta-bar { flex-wrap: wrap; white-space: normal; font-size: 11px; gap: 5px; max-width: 100%; width: 100%; order: 2; }
+    main { display: block; padding: 10px; }
+    .col { display: block; }
+    .card, .card.grow, .card.ratio-6, .card.ratio-4 { display: none; flex: none; height: auto; max-height: none; margin-bottom: 10px; padding: 12px; }
+    .card.m-active { display: flex; }
+    .card h2 { flex-wrap: wrap; gap: 6px; }
+    .scroll { flex: none; max-height: none; overflow-y: visible; padding-right: 0; }
+    .mobile-nav {
+      display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
+      background: rgba(255,255,255,.96); backdrop-filter: blur(10px);
+      border-top: 1px solid var(--line); padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+      gap: 6px; justify-content: space-around;
+    }
+    .m-btn {
+      flex: 1 1 0; border: 0; background: transparent; color: var(--muted);
+      font-size: 12px; font-weight: 500; padding: 6px 4px; border-radius: 10px;
+      cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px;
+    }
+    .m-btn.active { background: var(--accent-soft); color: var(--accent); font-weight: 700; }
   }
 </style>
 </head>
@@ -92,14 +111,14 @@ _HTML_PAGE = r"""<!doctype html>
 </header>
 <main>
   <div class="col">
-    <section class="card grow">
+    <section class="card grow m-active" id="sec-thoughts">
       <h2>实时内心独白（嘴上 vs 心里）<span class="badge" id="mood-badge">待更新</span></h2>
       <div id="warmth-box"></div>
       <div class="scroll" id="thoughts-list"><div class="empty">聊一轮后这里会实时浮现她的第一人称心里话...</div></div>
     </section>
   </div>
   <div class="col">
-    <section class="card ratio-6">
+    <section class="card ratio-6" id="sec-person">
       <h2>
         <span style="display:flex;gap:6px;align-items:center;">
           <button class="tab active" id="tab-card" onclick="switchPersonView('card')">主观印象卡</button>
@@ -110,7 +129,7 @@ _HTML_PAGE = r"""<!doctype html>
       <div class="scroll" id="person-card-box"><pre class="md" id="person-md">暂无人物档案</pre></div>
       <div class="scroll" id="person-obj-box" style="display:none;"><pre class="md" id="person-obj-md">暂无该会话客观摘要</pre></div>
     </section>
-    <section class="card ratio-4">
+    <section class="card ratio-4" id="sec-diary">
       <h2>
         <span style="display:flex;gap:6px;align-items:center;">
           <button class="tab active" id="tab-diary" onclick="switchMid('diary')">睡前私密日记</button>
@@ -138,7 +157,7 @@ _HTML_PAGE = r"""<!doctype html>
     </section>
   </div>
   <div class="col">
-    <section class="card grow">
+    <section class="card grow" id="sec-world">
       <h2>今日世界时间轴 & 支线 <span class="badge" id="evt-count">0 条</span></h2>
       <div class="scroll">
         <div id="arcs-list"></div>
@@ -147,6 +166,12 @@ _HTML_PAGE = r"""<!doctype html>
     </section>
   </div>
 </main>
+<nav class="mobile-nav">
+  <button class="m-btn active" id="mbtn-thoughts" onclick="switchMobileTab('thoughts')"><span>💭</span><span>内心</span></button>
+  <button class="m-btn" id="mbtn-world" onclick="switchMobileTab('world')"><span>🌍</span><span>世界轴</span></button>
+  <button class="m-btn" id="mbtn-person" onclick="switchMobileTab('person')"><span>👤</span><span>印象卡</span></button>
+  <button class="m-btn" id="mbtn-diary" onclick="switchMobileTab('diary')"><span>📖</span><span>日记/钱包</span></button>
+</nav>
 <script>
 let selectedPerson = null;
 let thoughtFilter = '__ALL__';
@@ -302,6 +327,15 @@ async function refresh(){
   }catch(e){}
 }
 function pickFilter(n){ thoughtFilter = n; if (n !== '__ALL__') selectedPerson = n; refresh(); }
+function switchMobileTab(k){
+  ['thoughts','world','person','diary'].forEach(id => {
+    const sec = document.getElementById('sec-' + id);
+    const btn = document.getElementById('mbtn-' + id);
+    if (sec) sec.classList.toggle('m-active', id === k);
+    if (btn) btn.classList.toggle('active', id === k);
+  });
+  window.scrollTo({top: 0, behavior: 'smooth'});
+}
 refresh();
 setInterval(refresh, 4000);
 </script>
