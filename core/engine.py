@@ -550,9 +550,9 @@ class HumanAgentEngine:
                 img_hint=img_hint,
             )
 
-            # Build clean 22-turn verbatim window (older context is covered by objective summaries + BM25 pre-recall,
-            # keeping the verbatim window lean prevents self-reinforcing AI phrasing drift!)
-            short_msgs = self.mem.get_short_messages(chat_id, limit=22)
+            # Gapless 12-turn FIFO sliding window: newest turns push in, spilled older turns flush cleanly into
+            # objective per-chat summaries (chats/<id>.jsonl) with zero hard truncation and zero overlap!
+            short_msgs = self.mem.get_fifo_window(chat_id, base_size=12, max_spill_buffer=5)
             new_start = max(0, len(short_msgs) - len(snapshot))
             lines: list[str] = []
             prev_ts = 0.0
@@ -761,10 +761,15 @@ class HumanAgentEngine:
                         bot_said=" / ".join(bubbles),
                     )
                 )
-            self._turns_since_delta[chat_id] = self._turns_since_delta.get(chat_id, 0) + 1
-            if self._turns_since_delta[chat_id] >= 6:
+            # Trigger FIFO spillover summary immediately once >= 6 messages slide out past the 12-turn active window!
+            unsum_cnt = len(self.mem.get_unsummarized_messages(chat_id, limit=80))
+            if unsum_cnt >= 18:
                 self._turns_since_delta[chat_id] = 0
-                asyncio.create_task(self.compiler.ingest_chat_delta(chat_id, chat_name=c_name, is_group=is_group))
+                asyncio.create_task(
+                    self.compiler.ingest_chat_delta(
+                        chat_id, chat_name=c_name, is_group=is_group, keep_recent=12, flush_all=False
+                    )
+                )
             else:
                 self._schedule_delta_ingest(chat_id, chat_name=c_name, is_group=is_group)
 
@@ -1039,7 +1044,9 @@ class HumanAgentEngine:
             except asyncio.CancelledError:
                 return
             self._turns_since_delta[chat_id] = 0
-            await self.compiler.ingest_chat_delta(chat_id, chat_name=chat_name, is_group=is_group)
+            await self.compiler.ingest_chat_delta(
+                chat_id, chat_name=chat_name, is_group=is_group, keep_recent=12, flush_all=True
+            )
 
         self._delta_tasks[chat_id] = asyncio.create_task(_later())
 

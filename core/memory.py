@@ -504,6 +504,14 @@ class MemorySystem:
     def get_short_messages(self, chat_id: str, limit: int = 44) -> list[dict[str, Any]]:
         return list((self._short_windows.get(chat_id) or [])[-limit:])
 
+    def get_fifo_window(self, chat_id: str, *, base_size: int = 12, max_spill_buffer: int = 5) -> list[dict[str, Any]]:
+        """Gapless FIFO sliding window: keeps `base_size` (12) live verbatim messages, softly holding
+        up to `max_spill_buffer` spilled unsummarized messages until FIFO spillover flushes them to chats/<id>.jsonl."""
+        unsummarized = self.get_unsummarized_messages(chat_id, limit=80)
+        if len(unsummarized) <= base_size:
+            return self.get_short_messages(chat_id, limit=base_size)
+        return unsummarized[-(base_size + max_spill_buffer) :]
+
     def get_recent_cross_chat_awareness(self, *, exclude_chat_id: str = "", limit: int = 6) -> str:
         """Full unified human awareness across ALL chats (DM & Group), clearly labeled with source ([私聊]/[群聊])."""
         now_ts = time.time()

@@ -154,10 +154,24 @@ class WikiCompiler:
         chat_name: str,
         is_group: bool,
         msgs: list[dict[str, Any]] | None = None,
+        keep_recent: int = 12,
+        flush_all: bool = False,
     ) -> dict[str, Any] | None:
-        """Stage 1: Appends a strictly OBJECTIVE factual summary of unsummarized turns to chats/<chat_id>.jsonl."""
-        batch = msgs if msgs is not None else self.mem.get_unsummarized_messages(chat_id, limit=80)
-        if len(batch) < 8:
+        """Stage 1: Appends a strictly OBJECTIVE factual summary of FIFO-spilled turns to chats/<chat_id>.jsonl.
+
+        - When `flush_all=False` (live FIFO sliding mode): only summarizes messages that have slid out
+          past the `keep_recent` (12) active window once >= 6 spilled messages accumulate — zero overlap, zero gap!
+        - When `flush_all=True` (quiet-time flush): summarizes all unsummarized messages (>= 6).
+        """
+        if msgs is not None:
+            batch = msgs
+        else:
+            unsummarized = self.mem.get_unsummarized_messages(chat_id, limit=80)
+            if flush_all or keep_recent <= 0:
+                batch = unsummarized
+            else:
+                batch = unsummarized[:-keep_recent] if len(unsummarized) > keep_recent else []
+        if len(batch) < 6:
             return None
         scope_lbl = f"群聊「{chat_name}」" if is_group else f"私聊「{chat_name}」"
         date_str = str(batch[-1].get("date") or today_str())
@@ -255,10 +269,24 @@ class WikiCompiler:
         body = f"日期：{td}\n" + "\n".join(x[1] for x in entries[-10:]) + "\n"
         self.mem.today_summary_path.write_text(body, encoding="utf-8")
 
-    async def ingest_chat_delta(self, chat_id: str, *, chat_name: str, is_group: bool) -> None:
-        """Two-stage memory maintenance: (1) Objective per-chat summary append; (2) Subjective person card evaluation."""
+    async def ingest_chat_delta(
+        self,
+        chat_id: str,
+        *,
+        chat_name: str,
+        is_group: bool,
+        keep_recent: int = 12,
+        flush_all: bool = False,
+    ) -> None:
+        """Two-stage memory maintenance: (1) Objective per-chat FIFO summary append; (2) Subjective person card evaluation."""
         async with self._lock:
-            rec = await self.summarize_chat_episode(chat_id, chat_name=chat_name, is_group=is_group)
+            rec = await self.summarize_chat_episode(
+                chat_id,
+                chat_name=chat_name,
+                is_group=is_group,
+                keep_recent=keep_recent,
+                flush_all=flush_all,
+            )
             if rec is None:
                 return
             self._refresh_today_summary_from_chats()
