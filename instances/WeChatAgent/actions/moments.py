@@ -31,7 +31,9 @@ def _format_moment(r: dict[str, Any]) -> str:
         if c_txt:
             c_au = str(cm.get("nickname") or cm.get("username") or "好友").strip()
             c_to = str(cm.get("reply_to_nickname") or cm.get("ref_nickname") or "").strip()
-            c_parts.append(f"{c_au}{('回复' + c_to) if c_to else ''}:「{c_txt}」")
+            c_id = str(cm.get("comment_id") or "").strip()
+            cid_tag = f"[cid={c_id}]" if c_id and c_id != "0" else ""
+            c_parts.append(f"{cid_tag}{c_au}{('回复' + c_to) if c_to else ''}:「{c_txt}」")
     if c_parts:
         s += " | 评论区: " + " ; ".join(c_parts)
     return s
@@ -190,6 +192,13 @@ class InteractMomentAction:
                 "type": "string",
                 "description": "当 action='comment' 时必填：自然简短的一句评论（4~35字，口语化，不端着）",
             },
+            "reply_comment_id": {
+                "type": "string",
+                "description": (
+                    "可选：仅当 action='comment' 且你要单独点着某条评论回复对方（微信里显示『回复 某人: ...』）时，"
+                    "填入目标评论的 comment_id（来自评论区 [cid=...]）；直接评论整条朋友圈时留空。"
+                ),
+            },
         },
         "required": ["sns_id", "action"],
     }
@@ -214,23 +223,29 @@ class InteractMomentAction:
             return ActionResult(ok=False, text="action 只能是 like 或 comment")
 
         txt = ""
+        rcid = ""
         if act == "comment":
             txt = clean_speech(str(args.get("content") or ""))
             if not txt:
                 return ActionResult(ok=False, text="评论内容为空")
+            rcid = str(args.get("reply_comment_id") or "").strip()
+            if rcid == "0":
+                rcid = ""
 
-        ok, detail = await ch.interact_moment(sid, action=act, content=txt)
+        ok, detail = await ch.interact_moment(sid, action=act, content=txt, reply_comment_id=rcid)
         if ok:
             if mem:
                 if act == "like":
                     await mem.append_raw_note("moment_like", f"给朋友圈(sns_id={sid})点了赞")
+                elif rcid:
+                    await mem.append_raw_note("moment_comment", f"在朋友圈(sns_id={sid})回复评论(cid={rcid})：「{txt}」")
                 else:
                     await mem.append_raw_note("moment_comment", f"在朋友圈(sns_id={sid})评论：「{txt}」")
             if self.moments_ctx and hasattr(self.moments_ctx, "invalidate"):
                 self.moments_ctx.invalidate()
             if act == "like":
                 return ActionResult(ok=True, text="已经点过赞了" if detail == "already_liked" else "点赞成功")
-            return ActionResult(ok=True, text=f"朋友圈评论已发出：「{txt}」")
+            return ActionResult(ok=True, text=f"朋友圈{'回复' if rcid else '评论'}已发出：「{txt}」")
         if detail in ("failed", "preflight"):
             return ActionResult(
                 ok=False,

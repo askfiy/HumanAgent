@@ -331,19 +331,35 @@ class WeChatV4Channel:
             logger.warning("post_moment failed: %r", e)
             return False
 
-    async def interact_moment(self, sns_id: str, action: str = "like", content: str = "") -> tuple[bool, str]:
+    async def interact_moment(
+        self,
+        sns_id: str,
+        action: str = "like",
+        content: str = "",
+        reply_comment_id: str = "",
+    ) -> tuple[bool, str]:
         sid = str(sns_id or "").strip()
         act = str(action or "like").strip().lower()
+        rcid = str(reply_comment_id or "").strip()
         if not sid or act not in ("like", "comment"):
             return False, "invalid_params"
-        payload = {"sns_id": sid, "action": act, "content": (content or "").strip() if act == "comment" else ""}
+        payload: dict[str, Any] = {
+            "sns_id": sid,
+            "action": act,
+            "content": (content or "").strip() if act == "comment" else "",
+        }
+        if act == "comment" and rcid and rcid != "0":
+            payload["reply_comment_id"] = rcid
         try:
             async with httpx.AsyncClient(timeout=20.0) as c:
                 r = await c.post(f"{self.gateway_url}/api/interact_moment", json=payload)
                 j = r.json() if r.content else {}
                 code = str(j.get("code") or "")
                 ok = r.status_code == 200 and (j.get("status") == 0 or code in ("completed", "already_liked"))
-                logger.info("Interact moment sns_id=%s action=%s ok=%s code=%s", sid, act, ok, code)
+                logger.info(
+                    "Interact moment sns_id=%s action=%s reply_cid=%s ok=%s code=%s",
+                    sid, act, rcid or "-", ok, code,
+                )
                 return ok, code or str(j.get("message") or f"HTTP {r.status_code}")
         except Exception as e:
             logger.warning("interact_moment failed: %r", e)

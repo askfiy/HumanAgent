@@ -42,7 +42,10 @@ def _fmt_row(r: dict[str, Any]) -> str:
         c_txt = str(cm.get("content") or cm.get("text") or "").strip()[:60]
         if c_txt:
             c_au = str(cm.get("nickname") or cm.get("username") or "好友").strip()
-            cmts.append(f"{c_au}:「{c_txt}」")
+            c_to = str(cm.get("reply_to_nickname") or cm.get("ref_nickname") or "").strip()
+            c_id = str(cm.get("comment_id") or "").strip()
+            cid_tag = f"[cid={c_id}]" if c_id and c_id != "0" else ""
+            cmts.append(f"{cid_tag}{c_au}{('回复' + c_to) if c_to else ''}:「{c_txt}」")
     if cmts:
         s += " | 评论:" + "; ".join(cmts)
     return s
@@ -116,7 +119,9 @@ class MomentNotificationWatcher:
         self.poll_interval_sec = max(30.0, float(poll_interval_sec))
         self._stop = asyncio.Event()
         self._seen_keys: set[str] = set()
+        self._seen_friend_posts: set[str] = set()
         self._initialized = False
+        self._friend_posts_initialized = False
         self._load_state()
 
     def _load_state(self) -> None:
@@ -125,16 +130,25 @@ class MomentNotificationWatcher:
                 data = json.loads(self.state_path.read_text(encoding="utf-8"))
                 self._seen_keys = set(data.get("seen_comments") or [])
                 self._initialized = True
+                if "seen_friend_posts" in data:
+                    self._seen_friend_posts = set(data.get("seen_friend_posts") or [])
+                    self._friend_posts_initialized = True
             except Exception:
                 self._seen_keys = set()
+                self._seen_friend_posts = set()
 
     def _save_state(self) -> None:
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             # Keep last 400 keys bounded
             items = list(self._seen_keys)[-400:]
+            fp_items = list(self._seen_friend_posts)[-400:]
             self.state_path.write_text(
-                json.dumps({"seen_comments": items}, ensure_ascii=False, indent=2),
+                json.dumps(
+                    {"seen_comments": items, "seen_friend_posts": fp_items},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
                 encoding="utf-8",
             )
         except Exception as e:
@@ -240,6 +254,60 @@ class MomentNotificationWatcher:
             self._save_state()
             await self._handle_new_comments(post_row, cms)
 
+        # ── Watch friends' newly published Moments (like / comment naturally) ──
+        if not self._friend_posts_initialized:
+            for r in rows:
+                sid = str(r.get("sns_id") or r.get("id") or "").strip()
+                if not sid:
+                    continue
+                is_self = bool(r.get("is_self")) or (self_id and str(r.get("author") or "") == self_id)
+                if not is_self:
+                    self._seen_friend_posts.add(sid)
+            self._friend_posts_initialized = True
+            self._save_state()
+            return
+
+        for r in rows:
+            sid = str(r.get("sns_id") or r.get("id") or "").strip()
+            if not sid or sid in self._seen_friend_posts:
+                continue
+            is_self = bool(r.get("is_self")) or (self_id and str(r.get("author") or "") == self_id)
+            if is_self:
+                continue
+            au_id = str(r.get("author") or r.get("username") or "").strip()
+            au_nick = str(r.get("nickname") or au_id or "好友").strip()
+            ct = str(r.get("content") or r.get("text") or "").strip()
+            mc = int(r.get("media_count") or 0)
+            if (not ct and mc <= 0) or any(k in ct or k in au_nick for k in _AD_KWS):
+                self._seen_friend_posts.add(sid)
+                self._save_state()
+                continue
+            pts = float(r.get("timestamp") or 0)
+            if pts > 0 and (now_ts - pts) > 21600.0:
+                self._seen_friend_posts.add(sid)
+                self._save_state()
+                continue
+            already_liked = bool(r.get("raw_like_flag")) or any(
+                self_id and str(lk.get("username") or "") == self_id
+                for lk in (r.get("likes") or [])
+                if isinstance(lk, dict)
+            )
+            already_commented = any(
+                self_id and str(cm.get("username") or "") == self_id
+                for cm in (r.get("comments") or [])
+                if isinstance(cm, dict)
+            )
+            if already_liked or already_commented:
+                self._seen_friend_posts.add(sid)
+                self._save_state()
+                continue
+            if au_id and self.engine.is_chat_busy(au_id, quiet_sec=20.0):
+                continue
+            self._seen_friend_posts.add(sid)
+            self._save_state()
+            await self._handle_new_friend_post(r)
+            break  # At most 1 new friend post per poll to keep pace natural
+
     async def _handle_new_comments(self, post_row: dict[str, Any], cms: list[dict[str, Any]]) -> None:
         if not cms:
             return
@@ -248,6 +316,9 @@ class MomentNotificationWatcher:
         post_txt = str(post_row.get("content") or "").strip()[:100]
         c_user = str(cm0.get("username") or "").strip()
         c_nick = str(cm0.get("nickname") or c_user or "好友").strip()
+        reply_cid = str(cm0.get("comment_id") or "").strip()
+        if reply_cid == "0":
+            reply_cid = ""
         new_lines = [str(c.get("content") or c.get("text") or "").strip() for c in cms if str(c.get("content") or c.get("text") or "").strip()]
         c_txt = "；".join(new_lines)
 
@@ -256,9 +327,12 @@ class MomentNotificationWatcher:
         thread_lines = []
         for c in all_cms:
             nm = str(c.get("nickname") or c.get("username") or "好友").strip()
+            r_to = str(c.get("reply_to_nickname") or "").strip()
+            c_id = str(c.get("comment_id") or "").strip()
+            cid_tag = f"[cid={c_id}] " if c_id and c_id != "0" else ""
             ct = str(c.get("content") or c.get("text") or "").strip()[:80]
             if ct:
-                thread_lines.append(f"- {nm}：{ct}")
+                thread_lines.append(f"- {cid_tag}{nm}{(' 回复 ' + r_to) if r_to else ''}：{ct}")
         thread_txt = "\n".join(thread_lines) if thread_lines else "（仅此一条评论）"
 
         # Recent DM context with this commenter to avoid repeating or colliding with just-sent messages
@@ -269,7 +343,7 @@ class MomentNotificationWatcher:
             else "（近期无私聊）"
         )
 
-        logger.info("Detected %d new Moment comment(s) on sns_id=%s from %s: %s", len(cms), sid, c_nick, c_txt[:60])
+        logger.info("Detected %d new Moment comment(s) on sns_id=%s (cid=%s) from %s: %s", len(cms), sid, reply_cid or "-", c_nick, c_txt[:60])
         await self.engine.mem.append_raw_note(
             "moment_comment_in",
             f"「{c_nick}」评论了我的朋友圈「{post_txt[:40]}」：「{c_txt}」",
@@ -305,6 +379,7 @@ class MomentNotificationWatcher:
             mem_ctx=mem_ctx,
             c_nick=c_nick,
             sid=sid,
+            reply_cid=reply_cid,
             post_txt=post_txt,
             c_txt=c_txt,
             thread_txt=thread_txt,
@@ -324,3 +399,98 @@ class MomentNotificationWatcher:
                 self.moments_ctx.invalidate()
         except Exception as e:
             logger.warning("[MomentReply] failed: %r", e)
+
+    async def _handle_new_friend_post(self, post_row: dict[str, Any]) -> None:
+        sid = str(post_row.get("sns_id") or post_row.get("id") or "").strip()
+        au_id = str(post_row.get("author") or post_row.get("username") or "").strip()
+        au_nick = str(post_row.get("nickname") or au_id or "好友").strip()
+        post_txt = str(post_row.get("content") or post_row.get("text") or "").strip()[:160]
+        mc = int(post_row.get("media_count") or 0)
+        media_hint = f"（配了{mc}张图/视频）" if mc else ""
+
+        likes = [
+            str(lk.get("nickname") or lk.get("username") or "").strip()
+            for lk in (post_row.get("likes") or [])
+            if isinstance(lk, dict) and (lk.get("nickname") or lk.get("username"))
+        ][:8]
+        likes_txt = "、".join(likes) if likes else "暂无"
+
+        all_cms = [c for c in (post_row.get("comments") or []) if isinstance(c, dict)][-8:]
+        thread_lines = []
+        for c in all_cms:
+            nm = str(c.get("nickname") or c.get("username") or "好友").strip()
+            r_to = str(c.get("reply_to_nickname") or "").strip()
+            c_id = str(c.get("comment_id") or "").strip()
+            cid_tag = f"[cid={c_id}] " if c_id and c_id != "0" else ""
+            ct = str(c.get("content") or c.get("text") or "").strip()[:80]
+            if ct:
+                thread_lines.append(f"- {cid_tag}{nm}{(' 回复 ' + r_to) if r_to else ''}：{ct}")
+        thread_txt = "\n".join(thread_lines) if thread_lines else "（暂无评论）"
+
+        dm_msgs = self.engine.mem.get_short_messages(au_id, limit=6) if au_id else []
+        recent_dm = (
+            "\n".join(f"[{m.get('time', '')}] {m.get('sender_name', '')}: {str(m.get('text', ''))[:80]}" for m in dm_msgs)
+            if dm_msgs
+            else "（近期无私聊）"
+        )
+
+        logger.info("Detected new friend Moment sns_id=%s from %s: %s", sid, au_nick, (post_txt or media_hint)[:60])
+        await self.engine.mem.append_raw_note(
+            "friend_moment_seen",
+            f"刷到「{au_nick}」刚发的朋友圈：「{post_txt[:60]}」{media_hint}",
+        )
+
+        env = {
+            "scope": "idle",
+            "engine": self.engine,
+            "channel": self.channel,
+            "memory": self.engine.mem,
+            "llm": self.engine.llm,
+            "voice_provider": self.engine.voice_provider,
+            "chat_id": au_id,
+            "is_group": False,
+            "speaker_id": au_id,
+            "speaker_name": au_nick,
+        }
+        live_ctx = await self.engine.gather_contexts(env)
+        mem_ctx = self.engine.mem.build_memory_context(
+            chat_id=au_id, is_group=False, speaker_id=au_id, speaker_name=au_nick
+        )
+        bg_txt = self.engine.build_static_prefix()
+
+        all_tools = self.engine._build_kernel_tools(
+            scope="idle", env=env, collected_attachments=[], flags={}
+        )
+        tools = [t for t in all_tools if t.name in ("interact_moment", "reach_out", "recall_memory")]
+
+        instructions = self.engine.prompts.render(
+            "moments_friend_post.instructions",
+            bg_txt=bg_txt,
+            live_ctx=live_ctx,
+            mem_ctx=mem_ctx,
+            au_nick=au_nick,
+            sid=sid,
+            post_txt=post_txt or "（无文字，纯配图）",
+            media_hint=media_hint,
+            likes_txt=likes_txt,
+            thread_txt=thread_txt,
+            recent_dm=recent_dm,
+        )
+        agent = Agent(
+            name="FriendMomentAgent",
+            instructions=instructions,
+            model=self.engine.llm.chat_model(),
+            model_settings=ModelSettings(temperature=0.78, top_p=0.88, max_tokens=700),
+            tools=tools,
+        )
+        try:
+            res = await Runner.run(
+                agent,
+                self.engine.prompts.render("moments_friend_post.user_prompt", au_nick=au_nick),
+                max_turns=4,
+            )
+            logger.info("[FriendMoment] %s -> %s", au_nick, str(res.final_output or "").strip()[:100])
+            if self.moments_ctx:
+                self.moments_ctx.invalidate()
+        except Exception as e:
+            logger.warning("[FriendMoment] failed: %r", e)
