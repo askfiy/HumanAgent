@@ -540,7 +540,7 @@ class MemorySystem:
         items.sort(key=lambda x: x[0], reverse=True)
         if not items:
             return ""
-        return "最近其他窗口聊过的事（来源已标明，如果当前有人问起别的窗口聊了啥，请如实结合这里的全貌或调用 recall_memory 查看，别只看最后一句瞎编）：\n" + "\n".join(x[1] for x in items[:limit])
+        return "（来源已标明，如果当前有人问起别的窗口聊了啥，请如实结合这里的全貌或调用 recall_memory 查看，别只看最后一句瞎编）\n" + "\n".join(x[1] for x in items[:limit])
 
     # ── now.md & Dynamic Self-Scheduled Wake Clock ──
 
@@ -920,10 +920,21 @@ class MemorySystem:
             await asyncio.to_thread(self._append_line_sync, p, line)
         return rec
 
-    def format_chat_summaries(self, chat_id: str, *, limit: int = 24, max_chars: int = 2600) -> str:
-        items = self.get_chat_summaries(chat_id, limit=limit)
+    def format_chat_summaries(
+        self,
+        chat_id: str,
+        *,
+        limit: int = 24,
+        max_chars: int = 2600,
+        before_ts: float = 0.0,
+    ) -> str:
+        items = self.get_chat_summaries(chat_id, limit=limit + 4 if before_ts > 0 else limit)
         if not items:
             return ""
+        if before_ts > 0:
+            items = [it for it in items if float(it.get("last_msg_ts") or 0.0) <= before_ts + 60.0]
+            if limit > 0:
+                items = items[-limit:]
         lines: list[str] = []
         for it in items:
             d_short = str(it.get("date") or "")[5:]  # MM-DD
@@ -1013,6 +1024,70 @@ class MemorySystem:
     def _find_group_wiki(self, chat_id: str, chat_name: str) -> str:
         return self._match_wiki_in_dir(self.groups_dir, [chat_name, chat_id], max_chars=1400)
 
+    @staticmethod
+    def normalize_embedded_md(text: str, *, base_level: int = 3, strip_leading_h1: bool = True) -> str:
+        """Normalizes heading levels of an embedded Markdown file so it never breaks its parent heading tree."""
+        raw = (text or "").strip()
+        if not raw:
+            return ""
+        lines = raw.splitlines()
+        # Drop stray empty list bullets (e.g. trailing "- ")
+        lines = [ln for ln in lines if not re.match(r"^\s*[-*]\s*$", ln)]
+        # Optionally strip duplicate document-level H1 (parent section already names the file)
+        if strip_leading_h1:
+            idx = 0
+            while idx < len(lines) and not lines[idx].strip():
+                idx += 1
+            if idx < len(lines) and re.match(r"^#\s+\S", lines[idx]):
+                lines.pop(idx)
+                while idx < len(lines) and not lines[idx].strip():
+                    lines.pop(idx)
+        # Find shallowest ATX heading level outside fenced code blocks
+        in_fence = False
+        min_lvl = 7
+        for ln in lines:
+            if ln.strip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if not in_fence:
+                m = re.match(r"^(#{1,6})\s+\S", ln)
+                if m:
+                    min_lvl = min(min_lvl, len(m.group(1)))
+        if min_lvl <= 6:
+            shift = base_level - min_lvl
+            in_fence = False
+            out_lines: list[str] = []
+            for ln in lines:
+                if ln.strip().startswith("```"):
+                    in_fence = not in_fence
+                    out_lines.append(ln)
+                    continue
+                if not in_fence:
+                    m = re.match(r"^(#{1,6})(\s+\S.*)$", ln)
+                    if m:
+                        new_lvl = min(6, max(base_level, len(m.group(1)) + shift))
+                        out_lines.append("#" * new_lvl + m.group(2))
+                        continue
+                out_lines.append(ln)
+            lines = out_lines
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+    @staticmethod
+    def _format_now_bullets(now_txt: str) -> str:
+        out: list[str] = []
+        for ln in (now_txt or "").splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            if s.startswith("- "):
+                out.append(s)
+            elif "：" in s:
+                k, v = s.split("：", 1)
+                out.append(f"- **{k.strip()}**：{v.strip()}")
+            else:
+                out.append(f"- {s}")
+        return "\n".join(out)
+
     def build_memory_context(
         self,
         *,
@@ -1023,18 +1098,19 @@ class MemorySystem:
         include_today_summary: bool = True,
         compact_for_chat: bool = False,
     ) -> str:
-        """Hot-reads local Markdown memory (now.md + self + global + relevant wiki + timeline INDEX) for Prompt."""
+        """Hot-reads local Markdown memory (now.md + self + global + relevant wiki + timeline INDEX) for Prompt.
+        Uses strict `##` section headings (and `###`/`####` for embedded wiki subheadings) under `# 记忆与状态`."""
         dt = now_dt()
         parts: list[str] = []
 
         now_txt = self.read_now()
         if now_txt:
-            parts.append(f"### 此刻状态（now.md）\n{now_txt}")
+            parts.append(f"## 此刻状态（now.md）\n{self._format_now_bullets(now_txt)}")
 
         if include_today_summary:
             td_sum = self.read_today_summary()
             if td_sum:
-                parts.append(f"### 今天稍早发生与聊过的事（today_summary.md）\n{td_sum}")
+                parts.append(f"## 今天稍早发生与聊过的事（today_summary.md）\n{self.normalize_embedded_md(td_sum, base_level=3)}")
 
         media_txt = self._format_recent_media(
             limit=2 if compact_for_chat else 8,
@@ -1042,52 +1118,60 @@ class MemorySystem:
             today_only=compact_for_chat,
         )
         if media_txt:
-            parts.append(f"### 今日照片记录\n{media_txt}")
+            parts.append(f"## 今日照片记录\n{media_txt}")
 
         self_txt = self._read_text_trim(self.wiki_dir / "self.md", 280 if compact_for_chat else 900)
-        if self_txt:
-            parts.append(f"### 近期想法（self.md）\n{self_txt}")
+        self_norm = self.normalize_embedded_md(self_txt, base_level=3)
+        if self_norm:
+            parts.append(f"## 近期想法（self.md）\n{self_norm}")
 
         glob_txt = self._read_text_trim(self.wiki_dir / "global.md", 240 if compact_for_chat else 700)
-        if glob_txt and "暂无特别约定" not in glob_txt:
-            parts.append(f"### 备忘与约定（global.md）\n{glob_txt}")
+        glob_norm = self.normalize_embedded_md(glob_txt, base_level=3)
+        if glob_norm and "暂无特别约定" not in glob_norm:
+            parts.append(f"## 备忘与约定（global.md）\n{glob_norm}")
 
         if not compact_for_chat:
             # Timeline awareness for idle/compiler/diary; active chat uses recall_memory + BM25 pre-recall on demand
             mo_idx = self._read_text_trim(self.timeline_dir / dt.strftime("%Y") / dt.strftime("%m") / "INDEX.md", 600)
-            if mo_idx and "暂无历史归档" not in mo_idx:
-                parts.append(f"### 近期记忆索引（可调 recall_memory 细查）\n{mo_idx}")
+            mo_norm = self.normalize_embedded_md(mo_idx, base_level=3)
+            if mo_norm and "暂无历史归档" not in mo_norm:
+                parts.append(f"## 近期记忆索引（可调 recall_memory 细查）\n{mo_norm}")
 
         # Relevant subjective person/group Wiki (current chat's objective summaries are bridged separately)
         if chat_id:
             if is_group:
                 c = self.ensure_chat(chat_id, is_group=True)
                 g_wiki = self._find_group_wiki(chat_id, str(c.get("name") or ""))
-                if g_wiki:
-                    parts.append(f"### 当前群聊印象档案\n{g_wiki}")
+                g_norm = self.normalize_embedded_md(g_wiki, base_level=3)
+                if g_norm:
+                    parts.append(f"## 当前群聊印象档案\n{g_norm}")
                 members = c.get("members") or {}
                 m_profiles: list[str] = []
                 for mwx, mnm in list(members.items())[:8]:
                     pw = self._find_person_wiki(str(mnm), str(mwx))
                     if pw:
-                        m_profiles.append(pw[:450])
+                        p_norm = self.normalize_embedded_md(pw[:450], base_level=4)
+                        if p_norm:
+                            m_profiles.append(f"### {mnm}\n{p_norm}")
                 if m_profiles:
-                    parts.append("### 群里相关朋友的主观印象卡\n" + "\n---\n".join(m_profiles))
+                    parts.append("## 群里相关朋友的主观印象卡\n\n" + "\n\n".join(m_profiles))
             else:
                 pw = self._find_person_wiki(speaker_name, speaker_id or chat_id)
-                if pw:
-                    parts.append(f"### 我对「{speaker_name or chat_id[:10]}」的印象档案\n{pw}")
+                p_norm = self.normalize_embedded_md(pw, base_level=3)
+                if p_norm:
+                    parts.append(f"## 我对「{speaker_name or chat_id[:10]}」的印象档案\n{p_norm}")
 
         if not compact_for_chat:
             has_extra_wiki = any(self.people_dir.glob("*.md")) or any(self.groups_dir.glob("*.md"))
             if has_extra_wiki:
                 w_idx = self._read_text_trim(self.wiki_dir / "index.md", 700)
-                if w_idx:
-                    parts.append(f"### 记忆目录（可调 recall_memory 查询）\n{w_idx}")
+                w_norm = self.normalize_embedded_md(w_idx, base_level=3)
+                if w_norm:
+                    parts.append(f"## 记忆目录（可调 recall_memory 查询）\n{w_norm}")
 
         cross = self.get_recent_cross_chat_awareness(exclude_chat_id=chat_id)
         if cross:
-            parts.append(f"### {cross}")
+            parts.append(f"## 最近其他窗口聊过的事\n{cross}")
 
         return "\n\n".join(parts)
 

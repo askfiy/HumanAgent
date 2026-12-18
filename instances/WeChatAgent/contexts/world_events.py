@@ -695,7 +695,7 @@ class WorldEventsContext:
                     age_min = (now_ts - float(e.get("ts") or 0.0)) / 60.0
                     fresh_tag = "【刚发生】" if age_min <= 25 else ""
                     lines.append(f"- [{e.get('time', '')}]{fresh_tag}{e.get('summary', '')}")
-                sections.append("刚发生不久的小插曲（聊到才顺口提，更早的见闻可用 check_life_info 查）：\n" + "\n".join(lines))
+                sections.append("## 刚发生不久的小插曲（聊到才顺口提，更早的见闻可用 check_life_info 查）\n" + "\n".join(lines))
             return "\n\n".join(sections)
 
         if today_evts:
@@ -705,7 +705,8 @@ class WorldEventsContext:
                 age_min = (now_ts - float(e.get("ts") or 0.0)) / 60.0
                 fresh_tag = "【刚发生】" if age_min <= 25 else ""
                 lines.append(f"- [{e.get('time', '')}]{fresh_tag}{e.get('summary', '')}")
-            sections.append(self.prompts.render("world_events.header") + "\n" + "\n".join(lines))
+            hdr = self.prompts.render("world_events.header").strip().rstrip("：:")
+            sections.append(f"## {hdr}\n" + "\n".join(lines))
 
         if active_arcs:
             arc_lines = []
@@ -713,6 +714,7 @@ class WorldEventsContext:
                 steps = a.get("steps") or []
                 latest = steps[-1] if steps else ""
                 arc_lines.append(f"- 「{a.get('title', '')}」最新进展：{latest}")
-            sections.append(self.prompts.render("world_events.arcs_header") + "\n" + "\n".join(arc_lines))
+            arc_hdr = self.prompts.render("world_events.arcs_header").strip().rstrip("：:")
+            sections.append(f"## {arc_hdr}\n" + "\n".join(arc_lines))
 
         return "\n\n".join(sections)

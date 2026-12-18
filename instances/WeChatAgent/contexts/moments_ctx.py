@@ -87,10 +87,10 @@ class WeChatMomentsContext:
 
         blocks: list[str] = []
         if self_posts:
-            blocks.append("你最近自己发过的朋友圈（含 sns_id、点赞与评论）：\n" + "\n".join(f"- {x}" for x in self_posts[:4]))
+            blocks.append("## 你最近自己发过的朋友圈（含 sns_id、点赞与评论）\n" + "\n".join(f"- {x}" for x in self_posts[:4]))
         if friend_posts:
-            blocks.append("好友最近发的朋友圈（含 sns_id）：\n" + "\n".join(f"- {x}" for x in friend_posts[:5]))
-        self._cached_text = "\n".join(blocks)
+            blocks.append("## 好友最近发的朋友圈（含 sns_id）\n" + "\n".join(f"- {x}" for x in friend_posts[:5]))
+        self._cached_text = "\n\n".join(blocks)
         if self_posts or friend_posts:
             logger.info("Moments context refreshed: %d self posts, %d friend posts", len(self_posts), len(friend_posts))
         return self._cached_text

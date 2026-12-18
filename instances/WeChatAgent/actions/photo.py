@@ -182,8 +182,8 @@ class DailyOutfitContext:
 class TakePhotoAction:
     name = "take_photo"
     description = (
-        "现场拍一张真实自然的生活照（多以自己为主角用 iPhone 前置自拍或定时延迟拍摄，自然做比心/比耶/托腮/wink/捧杯微笑等生动动作；"
-        "也可单独拍可爱的橘白猫汤圆、人猫合照、纯风景或美食静物——拍风景/美食/单拍猫时不要单独伸一只手入镜），会自动结合此刻杭州真实天气和天色出图。"
+        "现场拍一张真实自然的生活照：可拍城市风景/街景光影/美食/桌面物件、橘白猫汤圆、"
+        "或多样视角与真实情绪的人物生活照/自拍（搞怪/发呆/侧脸回眸/缩进围巾/靠窗/大笑/酷酷等，别千篇一律摆拍微笑），自动贴合杭州实时天气与天色。"
     )
     input_schema = {
         "type": "object",
@@ -381,7 +381,7 @@ class TakePhotoAction:
                         logger.debug("Dynamic pose planning (model=%s) failed: %r", m_name, e)
 
             # Fallback to static pool, avoiding recently used ones
-            poses = list(self.prompts.get("photo.selfie_poses", [])) or ["iPhone 前置自拍微俯近中景视角，自然微笑看镜头"]
+            poses = list(self.prompts.get("photo.selfie_poses", [])) or ["侧面三分之二生活抓拍视角，姿态松弛自然"]
             used_texts = {str(r.get("pose_cn") or "") for r in recent[-5:]}
             fresh = [p for p in poses if p not in used_texts] or poses
             picked = random.choice(fresh)
@@ -446,7 +446,7 @@ class TakePhotoAction:
         if not is_mirror:
             clean_q = re.sub(
                 r"(?:用\s*)?(?:iPhone|iphone|苹果手机|智能手机|手机)?\s*(?:前置摄像头|前置|定时延迟拍摄|延迟拍摄|定时拍|倒计时拍摄|手持自拍|举着手机)",
-                "自然近中景直视镜头",
+                "自然生活抓拍",
                 clean_q,
             )
             clean_q = re.sub(r"(?:iPhone|iphone|手机)", "", clean_q).strip()

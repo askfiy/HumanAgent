@@ -176,18 +176,43 @@ class HumanAgentEngine:
 
     async def gather_contexts(self, env: dict[str, Any]) -> str:
         scope = str(env.get("scope") or "").strip()
-        blocks: list[str] = []
+        basic_lines: list[str] = []
+        sections: list[str] = []
         for ctx in self.contexts:
             ctx_scopes = getattr(ctx, "scopes", None)
             if scope and ctx_scopes and scope not in ctx_scopes:
                 continue
             try:
                 txt = await ctx.get_text(env)
-                if txt and txt.strip():
-                    blocks.append(txt.strip())
+                if not txt or not txt.strip():
+                    continue
+                s = txt.strip()
+                if "\n" not in s and not s.startswith("#"):
+                    basic_lines.append(s if s.startswith("- ") else f"- {s}")
+                elif s.startswith("## "):
+                    sections.append(s)
+                else:
+                    # Promote leading "标题：" label of a multi-line block into a clean `## 标题` subheading
+                    first, rest = s.split("\n", 1)
+                    first_s = first.strip()
+                    if first_s.startswith("#"):
+                        sections.append(self.mem.normalize_embedded_md(s, base_level=2, strip_leading_h1=False))
+                    elif first_s.endswith(("：", ":")):
+                        sections.append(f"## {first_s.rstrip('：:')}\n{rest.strip()}")
+                    else:
+                        sections.append(s)
             except Exception as e:
                 logger.debug("Context %s failed: %r", ctx.name, e)
-        return "\n".join(blocks)
+        out: list[str] = []
+        if basic_lines:
+            out.append("## 基础实况\n" + "\n".join(basic_lines))
+        out.extend(sections)
+        return "\n\n".join(out)
+
+    # Core high-frequency tools always exposed on turn 1 in active chat; all other tools are
+    # dynamically loaded on-demand via `search_tools` (universal client-side deferred loading
+    # using openai-agents' per-turn `FunctionTool.is_enabled`, works on ALL ChatCompletions models!).
+    _CORE_CHAT_TOOLS: frozenset[str] = frozenset({"recall_memory", "send_voice", "send_meme", "check_life_info"})
 
     def _build_kernel_tools(
         self,
@@ -197,7 +222,8 @@ class HumanAgentEngine:
         collected_attachments: list[Attachment],
         flags: dict[str, Any],
     ) -> list[FunctionTool]:
-        tools: list[FunctionTool] = []
+        raw_tools: list[FunctionTool] = []
+        is_group = bool(env.get("is_group", False))
 
         # 1. Built-in recall_memory (powered by Okapi BM25 index across all white-box memory)
         async def _recall(ctx: Any, args_json: str) -> str:
@@ -208,25 +234,15 @@ class HumanAgentEngine:
                 chat_id=str(env.get("chat_id") or ""),
             )
 
-        tools.append(
+        raw_tools.append(
             FunctionTool(
                 name="recall_memory",
-                description=(
-                    "用 BM25 全库检索过去的记忆（聊天原话/客观摘要/时间线/日记/人物卡/身边事件）："
-                    "准备追问对方职业、爱好、过往承诺、某件旧事，或核实对方之前有没有提过某句话前，先搜一下防止失忆重复问！"
-                    "也支持查日期(YYYY-MM-DD / YYYY-MM)、人名/群名或路径。"
-                ),
+                description="用 BM25 检索过往记忆（聊天原话/摘要/日记/人物卡/旧事），查日期(YYYY-MM-DD)、人名或关键词。",
                 params_json_schema={
                     "type": "object",
                     "properties": {
-                        "target": {
-                            "type": "string",
-                            "description": "关键词（事件/物品/话题）、日期(YYYY-MM-DD/YYYY-MM)、人名/群名、或路径(如 timeline/INDEX.md)",
-                        },
-                        "date": {
-                            "type": "string",
-                            "description": "可选：限定只搜某天(YYYY-MM-DD)或某月(YYYY-MM)",
-                        },
+                        "target": {"type": "string", "description": "关键词、日期(YYYY-MM-DD/YYYY-MM)、人名/群名或路径"},
+                        "date": {"type": "string", "description": "可选：限定某天(YYYY-MM-DD)或某月(YYYY-MM)"},
                     },
                     "required": ["target"],
                 },
@@ -250,26 +266,20 @@ class HumanAgentEngine:
                 scene_name=str(args.get("scene_name") or ""),
             )
 
-        tools.append(
+        raw_tools.append(
             FunctionTool(
                 name="update_now",
-                description="更新你此刻在做什么、是否正处于外出/现场互动活动中、刚做完什么、待会儿打算干嘛，以及大概多少分钟后再看手机",
+                description="更新此刻状态 now.md（正在做什么、是否外出活动、刚做完的事、待会儿打算及下次看手机时间）",
                 params_json_schema={
                     "type": "object",
                     "properties": {
                         "current": {"type": "string", "description": "此刻在哪、正在做什么（简短一句白话）"},
-                        "done_append": {"type": "string", "description": "可选：刚完成翻篇的事，记下后就不会重复做"},
+                        "done_append": {"type": "string", "description": "可选：刚完成翻篇的事"},
                         "next_plan": {"type": "string", "description": "待会儿想做什么"},
-                        "next_check_minutes": {"type": "integer", "description": "大概多少分钟后再看手机（15~120）"},
-                        "going_to_sleep": {"type": "boolean", "description": "仅在 22:30 以后真准备关灯睡觉时设 true；22:30 之前绝不设 true"},
-                        "in_scene": {
-                            "type": "boolean",
-                            "description": "仅当你此刻真的身处进行中的外出/现场互动（如正在餐厅聚餐、看脱口秀/电影、逛街、爬山、清吧等）设 true；回家/在工位/睡觉或只是嘴上聊过去未来的计划时务必设 false",
-                        },
-                        "scene_name": {
-                            "type": "string",
-                            "description": "当 in_scene=true 时填写极简现场名（如：海底捞吃火锅 / 脱口秀第一排 / 北高峰爬山）",
-                        },
+                        "next_check_minutes": {"type": "integer", "description": "多少分钟后再看手机（15~120）"},
+                        "going_to_sleep": {"type": "boolean", "description": "仅 22:30 后真准备关灯睡觉设 true"},
+                        "in_scene": {"type": "boolean", "description": "正身处进行中的外出/现场互动活动时设 true，否则 false"},
+                        "scene_name": {"type": "string", "description": "in_scene=true 时的极简现场名"},
                     },
                     "required": ["current"],
                 },
@@ -288,14 +298,14 @@ class HumanAgentEngine:
                     flags["afterthought"] = (txt, delay)
                 return "好的，如果对方没先回话，过一会儿会顺手补发这句"
 
-            tools.append(
+            raw_tools.append(
                 FunctionTool(
                     name="send_afterthought",
-                    description="极偶尔使用：发完主回复后，过十几秒突然又想起半句小补充（如果对方已经先回消息会自动取消不发）。",
+                    description="极偶尔使用：发完主回复后十几秒补发半句小补充（对方先回话则自动取消）。",
                     params_json_schema={
                         "type": "object",
                         "properties": {
-                            "text": {"type": "string", "description": "过十几秒想补发的极短半句（4~16字）"},
+                            "text": {"type": "string", "description": "过十几秒补发的短句（4~16字）"},
                             "delay_seconds": {"type": "integer", "description": "延迟秒数（15~35）"},
                         },
                         "required": ["text"],
@@ -308,6 +318,8 @@ class HumanAgentEngine:
         # 3. All externally registered Actions matching this scope
         for act in self.actions.values():
             if scope not in act.scopes:
+                continue
+            if scope == "chat" and not is_group and act.name == "add_friend":
                 continue
             if not act.is_available():
                 continue
@@ -326,7 +338,7 @@ class HumanAgentEngine:
                     return res.text or ("完成" if res.ok else "暂时没成")
                 return _invoke
 
-            tools.append(
+            raw_tools.append(
                 FunctionTool(
                     name=act.name,
                     description=act.description,
@@ -335,7 +347,88 @@ class HumanAgentEngine:
                     strict_json_schema=False,
                 )
             )
-        return tools
+
+        # 4. In active chat scope, enable universal client-side deferred tool loading via `search_tools`!
+        if scope != "chat":
+            return raw_tools
+
+        core_tools: list[FunctionTool] = []
+        deferred_tools: list[FunctionTool] = []
+        unlocked: set[str] = set()
+        catalog_lines: list[str] = []
+
+        for t in raw_tools:
+            if t.name in self._CORE_CHAT_TOOLS:
+                core_tools.append(t)
+            else:
+                brief = re.split(r"[。！？\n；(（]", (t.description or "").strip())[0][:26]
+                catalog_lines.append(f"- {t.name}: {brief}")
+                t_name = t.name
+                t.is_enabled = lambda _ctx, _ag, _n=t_name: _n in unlocked
+                deferred_tools.append(t)
+
+        if not deferred_tools:
+            return core_tools
+
+        deferred_by_name = {t.name: t for t in deferred_tools}
+
+        async def _search_tools(ctx: Any, args_json: str) -> str:
+            try:
+                args = json.loads(args_json or "{}")
+            except Exception:
+                args = {}
+            req_names = args.get("names") or []
+            if isinstance(req_names, str):
+                req_names = [x.strip() for x in re.split(r"[,，\s]+", req_names) if x.strip()]
+            query = str(args.get("query") or "").strip().lower()
+
+            matched: list[str] = []
+            for nm in req_names:
+                n_low = str(nm).strip().lower()
+                if not n_low:
+                    continue
+                for k in deferred_by_name:
+                    if k.lower() == n_low or n_low in k.lower():
+                        if k not in matched:
+                            matched.append(k)
+            if query:
+                tokens = [tok for tok in re.split(r"[\s,，/、]+", query) if tok]
+                for k, tool_obj in deferred_by_name.items():
+                    hay = f"{k} {tool_obj.description or ''}".lower()
+                    if any(tok in hay for tok in tokens) and k not in matched:
+                        matched.append(k)
+
+            if not matched:
+                return "未匹配到工具。可加载列表：\n" + "\n".join(catalog_lines)
+
+            unlocked.update(matched)
+            logger.info("[search_tools] Unlocked deferred tools for current turn: %s", matched)
+            return f"已按需加载工具：{', '.join(matched)}，现在可以直接调用。"
+
+        search_tool = FunctionTool(
+            name="search_tools",
+            description=(
+                "按需加载以下扩展工具（加载后下一轮立即可调用）：\n"
+                + "\n".join(catalog_lines)
+            ),
+            params_json_schema={
+                "type": "object",
+                "properties": {
+                    "names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "要加载的精确工具名列表（如 ['take_photo'] 或 ['check_wallet']）",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "可选：按功能关键词搜索并加载（如 '拍照' / '钱包' / '朋友圈'）",
+                    },
+                },
+            },
+            on_invoke_tool=_search_tools,
+            strict_json_schema=False,
+        )
+        return [*core_tools, search_tool, *deferred_tools]
 
     # ── Queue & Concurrency Management (Zero Message Swallowing!) ──
 
@@ -501,8 +594,11 @@ class HumanAgentEngine:
                 "speaker_name": speaker_name,
             }
             live_ctx = await self.gather_contexts(env)
-            # In DM chat, `prior_sum` already bridges today's per-chat summaries — omit duplicate today_summary.md & old media noise!
-            prior_sum = self.mem.format_chat_summaries(chat_id, limit=5, max_chars=650)
+            # Gapless 12-turn FIFO sliding window formatted as NATIVE multi-turn user/assistant messages!
+            short_msgs = self.mem.get_fifo_window(chat_id, base_size=12, max_spill_buffer=5)
+            oldest_short_ts = float(short_msgs[0].get("ts") or 0.0) if short_msgs else 0.0
+            # In DM chat, `prior_sum` already bridges older per-chat summaries strictly BEFORE the live window
+            prior_sum = self.mem.format_chat_summaries(chat_id, limit=5, max_chars=650, before_ts=oldest_short_ts)
             mem_ctx = self.mem.build_memory_context(
                 chat_id=chat_id,
                 is_group=is_group,
@@ -551,9 +647,6 @@ class HumanAgentEngine:
             else:
                 img_hint = ""
 
-            # Gapless 12-turn FIFO sliding window formatted as NATIVE multi-turn user/assistant messages!
-            short_msgs = self.mem.get_fifo_window(chat_id, base_size=12, max_spill_buffer=5)
-            oldest_short_ts = float(short_msgs[0].get("ts") or 0.0) if short_msgs else 0.0
             joined_q = re.sub(r"[\s\W_]+", "", "".join(batch_texts or ""))
             has_recall_cue = bool(re.search(r"(姓|谁|哪|几|钱|啥时候|什么时候|记得|以前|之前|上次|昨天|前天|欠|账|卡|买过)", "".join(batch_texts or "")))
             auto_hits = (
@@ -569,12 +662,15 @@ class HumanAgentEngine:
             )
             prior_parts: list[str] = []
             if prior_sum:
-                prior_parts.append(f"### 稍早聊过的前情摘要（仅作背景，若与下方最新对话有变化一律以最新对话为准）\n{prior_sum}")
+                prior_parts.append(f"## 稍早聊过的前情摘要（仅作背景，若与下方最新对话有变化一律以最新对话为准）\n{prior_sum}")
             if auto_hits:
-                prior_parts.append(f"### 相关历史原话（按需核实，已翻篇的事无需重提）\n{auto_hits}")
+                prior_parts.append(f"## 相关历史原话（按需核实，已翻篇的事无需重提）\n{auto_hits}")
             prior_context = "\n\n".join(prior_parts)
 
             rhythm_hint, target_max_lines = self._sample_reply_rhythm(batch_texts, is_group=is_group)
+            scene_bullets = "\n".join(
+                f"- {s.strip()}" for s in (scene_note, voice_hint, img_hint) if s and s.strip()
+            )
 
             instructions = self.prompts.render(
                 "chat.instructions",
@@ -582,11 +678,10 @@ class HumanAgentEngine:
                 live_ctx=live_ctx,
                 mem_ctx=mem_ctx,
                 prior_context=prior_context,
-                scene_note=scene_note,
-                voice_hint=voice_hint,
-                img_hint=img_hint,
+                scene_bullets=scene_bullets,
                 rhythm_hint=rhythm_hint,
             )
+            instructions = re.sub(r"\n{3,}", "\n\n", instructions).strip()
 
             # Build true multi-turn [{"role": "user"|"assistant", "content": ...}] list with exact timestamps
             mt_items: list[dict[str, Any]] = []
@@ -651,7 +746,7 @@ class HumanAgentEngine:
 
             raw_out = ""
             try:
-                res = await Runner.run(agent, run_input, max_turns=6)
+                res = await Runner.run(agent, run_input, max_turns=8)
                 raw_out = str(res.final_output or "").strip()
             except Exception as e:
                 logger.warning("[%s] Primary ChatAgent failed (%r), retrying/fallback...", chat_id[:12], e)
@@ -665,7 +760,7 @@ class HumanAgentEngine:
                         tool_use_behavior=StopAtTools(stop_at_tool_names=["send_voice"]),
                         mcp_servers=self._mcp_servers,
                     )
-                    res = await Runner.run(fb_agent, run_input, max_turns=6)
+                    res = await Runner.run(fb_agent, run_input, max_turns=8)
                     raw_out = str(res.final_output or "").strip()
                 except Exception as e2:
                     logger.error("[%s] ChatAgent retry/fallback also failed: %r", chat_id[:12], e2)
