@@ -559,12 +559,15 @@ class HumanAgentEngine:
             for idx, m in enumerate(short_msgs):
                 mts = float(m.get("ts") or 0.0)
                 if prev_ts and mts - prev_ts >= 180:
-                    lines.append(f"  ── 隔了约 {max(3, int((mts - prev_ts) // 60))} 分钟 ──")
+                    gap_min = max(3, int((mts - prev_ts) // 60))
+                    gap_lbl = f"约 {gap_min // 60} 小时 {gap_min % 60} 分钟" if gap_min >= 60 else f"约 {gap_min} 分钟"
+                    lines.append(f"  ── 隔了{gap_lbl} ──")
                 prev_ts = mts
-                t_str = time.strftime("%H:%M", time.localtime(mts)) if mts > 0 else "--:--"
+                t_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(mts)) if mts > 0 else "未知时间"
                 who = self.self_display_name if m.get("role") == "assistant" else str(m.get("sender_name") or "对方")
                 mark = "【刚发】" if idx >= new_start else ""
                 lines.append(f"{mark}[{t_str}][{who}]: {m.get('text', '')}")
+            lines.append(f"（当前准确时间：{time.strftime('%Y-%m-%d %H:%M', time.localtime())}）")
 
             # Bridge earlier objective chat summaries + zero-latency BM25 pre-recall right above the 22 verbatim turns!
             prior_sum = self.mem.format_chat_summaries(chat_id, limit=20, max_chars=2400)
