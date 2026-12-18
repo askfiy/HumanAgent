@@ -959,8 +959,9 @@ class HumanAgentEngine:
         """Stage-2 Think->Speak WeChat Realizer: compresses AI essays into natural short human IM bubbles."""
         draft_lines = [clean_speech(ln) for ln in (draft or "").splitlines() if clean_speech(ln)]
         cleaned_draft = "\n".join(draft_lines)
-        # Fast-pass genuinely short 1-liners (<12 chars) with zero extra latency
-        if len(cleaned_draft) < 12 and len(draft_lines) <= max(1, max_lines):
+        # Preserve fresh, concise 1-2 line replies (<48 chars) verbatim! Only run Stage-2 compression
+        # when Stage-1 actually slipped into a 3+ line essay or long >=48 char wall of text.
+        if len(draft_lines) <= 2 and len(cleaned_draft) < 48:
             return draft
         recent_user = "\n".join(f"- {t[:120]}" for t in (batch_texts or [])[-3:] if t.strip()) or "（无）"
         recent_bot = "\n".join(f"- {t[:100]}" for t in (recent_bot_msgs or [])[-6:] if t.strip()) or "（无）"
