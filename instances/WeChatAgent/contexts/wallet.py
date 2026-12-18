@@ -268,12 +268,10 @@ class WalletStore:
         event_time: str = "",
         llm: Any = None,
     ) -> dict[str, Any] | None:
-        """Checks if an objective world event (+ her reaction) involves personally paying/receiving money and settles it."""
+        """Checks every world event (+ her reaction) for any real personal spending/shopping/income and settles it."""
         txt = (event_summary or "").strip()
         thought = (inner_thought or "").strip()
         if not txt or llm is None or self.prompts is None:
-            return None
-        if not (_FINANCE_CUES_RE.search(txt) or (thought and _FINANCE_CUES_RE.search(thought))):
             return None
 
         combined = txt[:460] + (f"\n【主角当时的决定/反应】\n{thought[:220]}" if thought else "")
