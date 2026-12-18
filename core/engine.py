@@ -561,9 +561,10 @@ class HumanAgentEngine:
                 if prev_ts and mts - prev_ts >= 180:
                     lines.append(f"  ── 隔了约 {max(3, int((mts - prev_ts) // 60))} 分钟 ──")
                 prev_ts = mts
+                t_str = time.strftime("%H:%M", time.localtime(mts)) if mts > 0 else "--:--"
                 who = self.self_display_name if m.get("role") == "assistant" else str(m.get("sender_name") or "对方")
                 mark = "【刚发】" if idx >= new_start else ""
-                lines.append(f"{mark}[{who}]: {m.get('text', '')}")
+                lines.append(f"{mark}[{t_str}][{who}]: {m.get('text', '')}")
 
             # Bridge earlier objective chat summaries + zero-latency BM25 pre-recall right above the 22 verbatim turns!
             prior_sum = self.mem.format_chat_summaries(chat_id, limit=20, max_chars=2400)
@@ -573,12 +574,18 @@ class HumanAgentEngine:
                 else ""
             )
             oldest_short_ts = float(short_msgs[0].get("ts") or 0.0) if short_msgs else 0.0
-            auto_hits = self.mem.auto_recall_for_turn(
-                batch_texts,
-                chat_id=chat_id,
-                exclude_after_ts=oldest_short_ts,
-                top_k=5,
-                max_chars=1200,
+            joined_q = re.sub(r"[\s\W_]+", "", "".join(batch_texts or ""))
+            has_recall_cue = bool(re.search(r"(姓|谁|哪|几|钱|啥时候|什么时候|记得|以前|之前|上次|昨天|前天|欠|账|卡|买过)", "".join(batch_texts or "")))
+            auto_hits = (
+                self.mem.auto_recall_for_turn(
+                    batch_texts,
+                    chat_id=chat_id,
+                    exclude_after_ts=oldest_short_ts,
+                    top_k=5,
+                    max_chars=1200,
+                )
+                if (len(joined_q) >= 5 or has_recall_cue)
+                else ""
             )
             auto_recall_block = (
                 f"【BM25 自动翻出的相关历史原话与事实（与对方刚发的这句高度相关，核实前情防失忆，已翻篇的事别无故重提）】\n{auto_hits}\n\n"
