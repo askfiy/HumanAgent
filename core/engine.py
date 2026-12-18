@@ -175,8 +175,12 @@ class HumanAgentEngine:
         return "\n\n".join(b for b in blocks if b)
 
     async def gather_contexts(self, env: dict[str, Any]) -> str:
+        scope = str(env.get("scope") or "").strip()
         blocks: list[str] = []
         for ctx in self.contexts:
+            ctx_scopes = getattr(ctx, "scopes", None)
+            if scope and ctx_scopes and scope not in ctx_scopes:
+                continue
             try:
                 txt = await ctx.get_text(env)
                 if txt and txt.strip():
@@ -498,7 +502,7 @@ class HumanAgentEngine:
             }
             live_ctx = await self.gather_contexts(env)
             # In DM chat, `prior_sum` already bridges today's per-chat summaries — omit duplicate today_summary.md & old media noise!
-            prior_sum = self.mem.format_chat_summaries(chat_id, limit=8, max_chars=1100)
+            prior_sum = self.mem.format_chat_summaries(chat_id, limit=5, max_chars=650)
             mem_ctx = self.mem.build_memory_context(
                 chat_id=chat_id,
                 is_group=is_group,

@@ -162,9 +162,10 @@ class DailyMealStore:
 
 
 class DailyMealContext:
-    """Single-source-of-truth daily meal plan context shared across chat and idle wake."""
+    """Single-source-of-truth daily meal plan context (auto-injected in idle; self-loaded in chat via check_life_info)."""
 
     name = "daily_meals"
+    scopes = ("idle",)
 
     def __init__(self, store: DailyMealStore, weather_ctx: Any = None, clock_ctx: Any = None) -> None:
         self.store = store

@@ -25,6 +25,7 @@ from core.prompts import CORE_PROMPTS_PATH, PromptStore
 from core.scheduler import LifeScheduler
 
 from actions.moments import BrowseMomentsAction, InteractMomentAction, PostMomentAction
+from actions.perception import PerceptionSkillAction
 from actions.photo import DailyOutfitContext, DailyOutfitStore, PickAlbumPhotoAction, TakePhotoAction
 from actions.social import AddFriendAction, ReachOutAction, SendMemeAction
 from actions.voice import SendVoiceAction
@@ -123,25 +124,27 @@ def build_runtime(
     wallet_store = WalletStore(INSTANCE_DIR / "data" / "wallet.json", prompts=prompts)
     engine.register_context(WalletContext(wallet_store))
 
+    world_events_ctx = None
     if "world_events" in enabled_ctx:
-        engine.register_context(
-            WorldEventsContext(
-                store_dir=INSTANCE_DIR / "data" / "world_events",
-                legacy_store_path=INSTANCE_DIR / "data" / "world_events.json",
-                prompts=prompts,
-                clock_ctx=clock_ctx,
-                weather_ctx=weather_ctx,
-                signals_ctx=signals_ctx,
-                wallet_store=wallet_store,
-            )
+        world_events_ctx = WorldEventsContext(
+            store_dir=INSTANCE_DIR / "data" / "world_events",
+            legacy_store_path=INSTANCE_DIR / "data" / "world_events.json",
+            prompts=prompts,
+            clock_ctx=clock_ctx,
+            weather_ctx=weather_ctx,
+            signals_ctx=signals_ctx,
+            wallet_store=wallet_store,
         )
+        engine.register_context(world_events_ctx)
 
     # 4. External Pluggable Actions + Dynamic Weather-Aware Daily Outfit & Daily Meals Context
     enabled_act = set(cfg.get("actions") or [])
     outfit_store = DailyOutfitStore(INSTANCE_DIR / "data" / "today_outfit.json", prompts=prompts)
-    engine.register_context(DailyOutfitContext(outfit_store, weather_ctx=weather_ctx, clock_ctx=clock_ctx))
+    outfit_ctx = DailyOutfitContext(outfit_store, weather_ctx=weather_ctx, clock_ctx=clock_ctx)
+    engine.register_context(outfit_ctx)
     meal_store = DailyMealStore(INSTANCE_DIR / "data" / "today_meals.json", prompts=prompts)
-    engine.register_context(DailyMealContext(meal_store, weather_ctx=weather_ctx, clock_ctx=clock_ctx))
+    meal_ctx = DailyMealContext(meal_store, weather_ctx=weather_ctx, clock_ctx=clock_ctx)
+    engine.register_context(meal_ctx)
 
     photo_action = TakePhotoAction(
         provider=image_provider,
@@ -163,6 +166,12 @@ def build_runtime(
         "send_meme": meme_action,
         "web_search": WebSearchAction(),
         "check_wallet": WalletAction(wallet_store),
+        "check_life_info": PerceptionSkillAction(
+            outfit_ctx=outfit_ctx,
+            meal_ctx=meal_ctx,
+            signals_ctx=signals_ctx,
+            world_events_ctx=world_events_ctx,
+        ),
     }
     for name, act in action_pool.items():
         if name in enabled_act:

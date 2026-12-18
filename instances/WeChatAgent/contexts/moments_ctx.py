@@ -53,6 +53,7 @@ def _fmt_row(r: dict[str, Any]) -> str:
 
 class WeChatMomentsContext:
     name = "wechat_moments"
+    scopes = ("idle",)
 
     def __init__(self, channel: Any, *, refresh_sec: float = 180.0) -> None:
         self.channel = channel

@@ -252,18 +252,20 @@ class MemorySystem:
     def _save_recent_media_sync(self) -> None:
         self._write_json_sync(self.media_queue_path, self._recent_media[-20:])
 
-    def _format_recent_media(self, *, limit: int = 5, skip_memes: bool = True) -> str:
+    def _format_recent_media(self, *, limit: int = 5, skip_memes: bool = True, today_only: bool = False) -> str:
         if not self._recent_media:
             return ""
+        td = today_str()
         filtered = [
             it for it in self._recent_media
             if not (skip_memes and str(it.get("summary") or "").startswith("表情包:"))
+            and (not today_only or str(it.get("date") or "") == td)
         ]
         lines: list[str] = []
         for it in filtered[-limit:]:
             md = str(it.get("date") or "")[5:]  # MM-DD
             tm = str(it.get("time") or "")[:5]
-            lines.append(f"- [{md} {tm}] {it.get('direction', '')}：{str(it.get('summary', ''))[:90]}")
+            lines.append(f"- [{md} {tm}] {it.get('direction', '')}：{str(it.get('summary', ''))[:70]}")
         return "\n".join(lines)
 
     def _raw_path_for(self, dt: datetime | None = None) -> Path:
@@ -1034,15 +1036,19 @@ class MemorySystem:
             if td_sum:
                 parts.append(f"### 今天稍早发生与聊过的事（today_summary.md）\n{td_sum}")
 
-        media_txt = self._format_recent_media(limit=4 if compact_for_chat else 10, skip_memes=True)
+        media_txt = self._format_recent_media(
+            limit=2 if compact_for_chat else 8,
+            skip_memes=True,
+            today_only=compact_for_chat,
+        )
         if media_txt:
-            parts.append(f"### 近期照片记录\n{media_txt}")
+            parts.append(f"### 今日照片记录\n{media_txt}")
 
-        self_txt = self._read_text_trim(self.wiki_dir / "self.md", 450 if compact_for_chat else 900)
+        self_txt = self._read_text_trim(self.wiki_dir / "self.md", 280 if compact_for_chat else 900)
         if self_txt:
             parts.append(f"### 近期想法（self.md）\n{self_txt}")
 
-        glob_txt = self._read_text_trim(self.wiki_dir / "global.md", 350 if compact_for_chat else 700)
+        glob_txt = self._read_text_trim(self.wiki_dir / "global.md", 240 if compact_for_chat else 700)
         if glob_txt and "暂无特别约定" not in glob_txt:
             parts.append(f"### 备忘与约定（global.md）\n{glob_txt}")
 

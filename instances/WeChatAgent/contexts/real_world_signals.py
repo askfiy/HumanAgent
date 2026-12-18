@@ -18,9 +18,10 @@ _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0
 
 
 class RealWorldSignalsContext:
-    """ContextProtocol plugin injecting 4~5 lighthearted real-world trending topics."""
+    """ContextProtocol plugin injecting 4~5 lighthearted real-world trending topics (auto in idle; self-loaded in chat)."""
 
     name = "real_world_signals"
+    scopes = ("idle",)
 
     def __init__(self, prompts: PromptStore, *, refresh_sec: float = 10800.0, max_items: int = 5) -> None:
         self.prompts = prompts

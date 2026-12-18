@@ -325,9 +325,10 @@ class WalletStore:
 
 
 class WalletContext:
-    """Injects concise live wallet balance into chat & idle environment."""
+    """Injects concise live wallet balance in idle; self-loaded in chat via check_wallet."""
 
     name = "wallet"
+    scopes = ("idle",)
 
     def __init__(self, store: WalletStore) -> None:
         self.store = store

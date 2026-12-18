@@ -157,9 +157,10 @@ class DailyOutfitStore:
 
 
 class DailyOutfitContext:
-    """Single-source-of-truth outfit context shared by chat prompts and photo generation."""
+    """Single-source-of-truth outfit context (auto-injected in idle; self-loaded in chat via check_life_info)."""
 
     name = "daily_outfit"
+    scopes = ("idle",)
 
     def __init__(self, store: DailyOutfitStore, weather_ctx: Any = None, clock_ctx: Any = None) -> None:
         self.store = store

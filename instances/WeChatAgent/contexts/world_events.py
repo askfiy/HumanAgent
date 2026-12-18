@@ -682,9 +682,25 @@ class WorldEventsContext:
 
         now_ts = time.time()
         sections: list[str] = []
+        if scope == "chat":
+            # Keep chat context lean: only inject up to 2 recent events from the last 2.5 hours;
+            # earlier today's events & arcs can be self-loaded via check_life_info(topic="today_events").
+            recent = [
+                e for e in today_evts[-3:]
+                if (now_ts - float(e.get("ts") or 0.0)) <= 9000.0
+            ][-2:]
+            if recent:
+                lines = []
+                for e in recent:
+                    age_min = (now_ts - float(e.get("ts") or 0.0)) / 60.0
+                    fresh_tag = "【刚发生】" if age_min <= 25 else ""
+                    lines.append(f"- [{e.get('time', '')}]{fresh_tag}{e.get('summary', '')}")
+                sections.append("刚发生不久的小插曲（聊到才顺口提，更早的见闻可用 check_life_info 查）：\n" + "\n".join(lines))
+            return "\n\n".join(sections)
+
         if today_evts:
             lines = []
-            # Inject up to last 6 events from today so context stays rich yet concise
+            # Idle wake gets full rich today's events + active arcs
             for e in today_evts[-6:]:
                 age_min = (now_ts - float(e.get("ts") or 0.0)) / 60.0
                 fresh_tag = "【刚发生】" if age_min <= 25 else ""
