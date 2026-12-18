@@ -497,8 +497,15 @@ class HumanAgentEngine:
                 "speaker_name": speaker_name,
             }
             live_ctx = await self.gather_contexts(env)
+            # In DM chat, `prior_sum` already bridges today's per-chat summaries — omit duplicate today_summary.md & old media noise!
+            prior_sum = self.mem.format_chat_summaries(chat_id, limit=8, max_chars=1100)
             mem_ctx = self.mem.build_memory_context(
-                chat_id=chat_id, is_group=is_group, speaker_id=speaker_id, speaker_name=speaker_name
+                chat_id=chat_id,
+                is_group=is_group,
+                speaker_id=speaker_id,
+                speaker_name=speaker_name,
+                include_today_summary=not bool(prior_sum and not is_group),
+                compact_for_chat=True,
             )
             bg_txt = self.build_static_prefix()
 
@@ -540,42 +547,8 @@ class HumanAgentEngine:
             else:
                 img_hint = ""
 
-            instructions = self.prompts.render(
-                "chat.instructions",
-                bg_txt=bg_txt,
-                live_ctx=live_ctx,
-                mem_ctx=mem_ctx,
-                scene_note=scene_note,
-                voice_hint=voice_hint,
-                img_hint=img_hint,
-            )
-
-            # Gapless 12-turn FIFO sliding window: newest turns push in, spilled older turns flush cleanly into
-            # objective per-chat summaries (chats/<id>.jsonl) with zero hard truncation and zero overlap!
+            # Gapless 12-turn FIFO sliding window formatted as NATIVE multi-turn user/assistant messages!
             short_msgs = self.mem.get_fifo_window(chat_id, base_size=12, max_spill_buffer=5)
-            new_start = max(0, len(short_msgs) - len(snapshot))
-            lines: list[str] = []
-            prev_ts = 0.0
-            for idx, m in enumerate(short_msgs):
-                mts = float(m.get("ts") or 0.0)
-                if prev_ts and mts - prev_ts >= 180:
-                    gap_min = max(3, int((mts - prev_ts) // 60))
-                    gap_lbl = f"约 {gap_min // 60} 小时 {gap_min % 60} 分钟" if gap_min >= 60 else f"约 {gap_min} 分钟"
-                    lines.append(f"  ── 隔了{gap_lbl} ──")
-                prev_ts = mts
-                t_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(mts)) if mts > 0 else "未知时间"
-                who = self.self_display_name if m.get("role") == "assistant" else str(m.get("sender_name") or "对方")
-                mark = "【刚发】" if idx >= new_start else ""
-                lines.append(f"{mark}[{t_str}][{who}]: {m.get('text', '')}")
-            lines.append(f"（当前准确时间：{time.strftime('%Y-%m-%d %H:%M', time.localtime())}）")
-
-            # Bridge earlier objective chat summaries + zero-latency BM25 pre-recall right above the 22 verbatim turns!
-            prior_sum = self.mem.format_chat_summaries(chat_id, limit=20, max_chars=2400)
-            prior_summary_block = (
-                f"【更早聊过的前情客观摘要（紧接在下面聊天记录之前，事实均已发生、直接记在脑子里即可）】\n{prior_sum}\n\n"
-                if prior_sum
-                else ""
-            )
             oldest_short_ts = float(short_msgs[0].get("ts") or 0.0) if short_msgs else 0.0
             joined_q = re.sub(r"[\s\W_]+", "", "".join(batch_texts or ""))
             has_recall_cue = bool(re.search(r"(姓|谁|哪|几|钱|啥时候|什么时候|记得|以前|之前|上次|昨天|前天|欠|账|卡|买过)", "".join(batch_texts or "")))
@@ -584,38 +557,81 @@ class HumanAgentEngine:
                     batch_texts,
                     chat_id=chat_id,
                     exclude_after_ts=oldest_short_ts,
-                    top_k=5,
-                    max_chars=1200,
+                    top_k=4,
+                    max_chars=900,
                 )
                 if (len(joined_q) >= 5 or has_recall_cue)
                 else ""
             )
-            auto_recall_block = (
-                f"【BM25 自动翻出的相关历史原话与事实（与对方刚发的这句高度相关，核实前情防失忆，已翻篇的事别无故重提）】\n{auto_hits}\n\n"
-                if auto_hits
-                else ""
-            )
+            prior_parts: list[str] = []
+            if prior_sum:
+                prior_parts.append(f"### 稍早聊过的前情摘要（仅作背景，若与下方最新对话有变化一律以最新对话为准）\n{prior_sum}")
+            if auto_hits:
+                prior_parts.append(f"### 相关历史原话（按需核实，已翻篇的事无需重提）\n{auto_hits}")
+            prior_context = "\n\n".join(prior_parts)
+
             rhythm_hint, target_max_lines = self._sample_reply_rhythm(batch_texts, is_group=is_group)
-            user_text = self.prompts.render(
-                "chat.user_prompt",
-                prior_summary_block=prior_summary_block,
-                auto_recall_block=auto_recall_block,
-                history_lines="\n".join(lines),
+
+            instructions = self.prompts.render(
+                "chat.instructions",
+                bg_txt=bg_txt,
+                live_ctx=live_ctx,
+                mem_ctx=mem_ctx,
+                prior_context=prior_context,
+                scene_note=scene_note,
+                voice_hint=voice_hint,
+                img_hint=img_hint,
                 rhythm_hint=rhythm_hint,
             )
-            run_input: Any = (
-                [{"role": "user", "content": [{"type": "input_text", "text": user_text}, {"type": "input_image", "image_url": active_img}]}]
-                if attach_pixels
-                else user_text
-            )
+
+            # Build true multi-turn [{"role": "user"|"assistant", "content": ...}] list with exact timestamps
+            mt_items: list[dict[str, Any]] = []
+            prev_ts = 0.0
+            for m in short_msgs:
+                role = "assistant" if m.get("role") == "assistant" else "user"
+                mts = float(m.get("ts") or 0.0)
+                gap_prefix = ""
+                if prev_ts and mts - prev_ts >= 180:
+                    gap_min = max(3, int((mts - prev_ts) // 60))
+                    gap_lbl = f"约 {gap_min // 60} 小时 {gap_min % 60} 分钟" if gap_min >= 60 else f"约 {gap_min} 分钟"
+                    gap_prefix = f"── 隔了{gap_lbl} ──\n"
+                prev_ts = mts
+                t_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(mts)) if mts > 0 else ""
+                raw_txt = str(m.get("text") or "").strip()
+                if not raw_txt:
+                    continue
+                if role == "assistant":
+                    line = raw_txt
+                else:
+                    who = str(m.get("sender_name") or "对方")
+                    line = f"{gap_prefix}[{t_str}] {who}: {raw_txt}" if t_str else f"{gap_prefix}{who}: {raw_txt}"
+                if mt_items and mt_items[-1]["role"] == role:
+                    mt_items[-1]["content"] = str(mt_items[-1]["content"]) + "\n" + line
+                else:
+                    mt_items.append({"role": role, "content": line})
+
+            if not mt_items:
+                mt_items = [{"role": "user", "content": f"[{time.strftime('%Y-%m-%d %H:%M')}] {speaker_name}: " + "\n".join(batch_texts)}]
+            elif mt_items[0]["role"] == "assistant":
+                mt_items.insert(0, {"role": "user", "content": "（接上文对话）"})
+            if mt_items[-1]["role"] != "user":
+                mt_items.append({"role": "user", "content": f"[{time.strftime('%Y-%m-%d %H:%M')}] {speaker_name}: " + "\n".join(batch_texts)})
+
+            if attach_pixels and active_img:
+                last_txt = str(mt_items[-1]["content"])
+                mt_items[-1]["content"] = [
+                    {"type": "input_text", "text": last_txt},
+                    {"type": "input_image", "image_url": active_img},
+                ]
+            run_input: Any = mt_items
 
             collected_attachments: list[Attachment] = []
             flags: dict[str, Any] = {}
             tools = self._build_kernel_tools(scope="chat", env=env, collected_attachments=collected_attachments, flags=flags)
 
             chat_settings = ModelSettings(
-                temperature=0.84,
-                top_p=0.92,
+                temperature=0.76,
+                top_p=0.90,
                 max_tokens=4096,
                 extra_body=self.llm.extra_body("high"),
             )
@@ -965,9 +981,8 @@ class HumanAgentEngine:
         """Stage-2 Think->Speak WeChat Realizer: compresses AI essays into natural short human IM bubbles."""
         draft_lines = [clean_speech(ln) for ln in (draft or "").splitlines() if clean_speech(ln)]
         cleaned_draft = "\n".join(draft_lines)
-        # Preserve fresh, concise 1-2 line replies (<48 chars) verbatim! Only run Stage-2 compression
-        # when Stage-1 actually slipped into a 3+ line essay or long >=48 char wall of text.
-        if len(draft_lines) <= 2 and len(cleaned_draft) < 48:
+        # Preserve fresh 1-2 line replies (<95 chars) verbatim so the main reasoning model speaks directly!
+        if len(draft_lines) <= 2 and len(cleaned_draft) < 95:
             return draft
         recent_user = "\n".join(f"- {t[:120]}" for t in (batch_texts or [])[-3:] if t.strip()) or "（无）"
         recent_bot = "\n".join(f"- {t[:100]}" for t in (recent_bot_msgs or [])[-6:] if t.strip()) or "（无）"

@@ -252,14 +252,18 @@ class MemorySystem:
     def _save_recent_media_sync(self) -> None:
         self._write_json_sync(self.media_queue_path, self._recent_media[-20:])
 
-    def _format_recent_media(self) -> str:
+    def _format_recent_media(self, *, limit: int = 5, skip_memes: bool = True) -> str:
         if not self._recent_media:
             return ""
+        filtered = [
+            it for it in self._recent_media
+            if not (skip_memes and str(it.get("summary") or "").startswith("表情包:"))
+        ]
         lines: list[str] = []
-        for it in self._recent_media[-20:]:
+        for it in filtered[-limit:]:
             md = str(it.get("date") or "")[5:]  # MM-DD
             tm = str(it.get("time") or "")[:5]
-            lines.append(f"- [{md} {tm}] {it.get('direction', '')}：{it.get('summary', '')}")
+            lines.append(f"- [{md} {tm}] {it.get('direction', '')}：{str(it.get('summary', ''))[:90]}")
         return "\n".join(lines)
 
     def _raw_path_for(self, dt: datetime | None = None) -> Path:
@@ -1014,6 +1018,8 @@ class MemorySystem:
         is_group: bool = False,
         speaker_id: str = "",
         speaker_name: str = "",
+        include_today_summary: bool = True,
+        compact_for_chat: bool = False,
     ) -> str:
         """Hot-reads local Markdown memory (now.md + self + global + relevant wiki + timeline INDEX) for Prompt."""
         dt = now_dt()
@@ -1021,30 +1027,32 @@ class MemorySystem:
 
         now_txt = self.read_now()
         if now_txt:
-            parts.append(f"### 你此刻在做什么（now.md，仅供心里有数；刚在聊天里提过的细节不要重复说）\n{now_txt}")
+            parts.append(f"### 此刻状态（now.md）\n{now_txt}")
 
-        td_sum = self.read_today_summary()
-        if td_sum:
-            parts.append(f"### 今天稍早聊过与发生过的事（today_summary.md，背景记忆，已翻篇的事绝不旧事重提或再说一遍）\n{td_sum}")
+        if include_today_summary:
+            td_sum = self.read_today_summary()
+            if td_sum:
+                parts.append(f"### 今天稍早发生与聊过的事（today_summary.md）\n{td_sum}")
 
-        media_txt = self._format_recent_media()
+        media_txt = self._format_recent_media(limit=4 if compact_for_chat else 10, skip_memes=True)
         if media_txt:
-            parts.append(f"### 近期发过与收到的照片（最近20条，记得自己发过什么）\n{media_txt}")
+            parts.append(f"### 近期照片记录\n{media_txt}")
 
-        self_txt = self._read_text_trim(self.wiki_dir / "self.md", 1000)
+        self_txt = self._read_text_trim(self.wiki_dir / "self.md", 450 if compact_for_chat else 900)
         if self_txt:
-            parts.append(f"### 你的近期目标与念想（wiki/self.md）\n{self_txt}")
+            parts.append(f"### 近期想法（self.md）\n{self_txt}")
 
-        glob_txt = self._read_text_trim(self.wiki_dir / "global.md", 800)
+        glob_txt = self._read_text_trim(self.wiki_dir / "global.md", 350 if compact_for_chat else 700)
         if glob_txt and "暂无特别约定" not in glob_txt:
-            parts.append(f"### 备忘与约定（wiki/global.md）\n{glob_txt}")
+            parts.append(f"### 备忘与约定（global.md）\n{glob_txt}")
 
-        # Timeline awareness: inject ONLY current month's compact daily index (avoid 3-layer echo; use recall_memory for older details)
-        mo_idx = self._read_text_trim(self.timeline_dir / dt.strftime("%Y") / dt.strftime("%m") / "INDEX.md", 900)
-        if mo_idx and "暂无历史归档" not in mo_idx:
-            parts.append(f"### 近期记忆索引（查某天原话、跨月旧事或搜某件事哪天发生，可调 recall_memory）\n{mo_idx}")
+        if not compact_for_chat:
+            # Timeline awareness for idle/compiler/diary; active chat uses recall_memory + BM25 pre-recall on demand
+            mo_idx = self._read_text_trim(self.timeline_dir / dt.strftime("%Y") / dt.strftime("%m") / "INDEX.md", 600)
+            if mo_idx and "暂无历史归档" not in mo_idx:
+                parts.append(f"### 近期记忆索引（可调 recall_memory 细查）\n{mo_idx}")
 
-        # Relevant subjective person/group Wiki (current chat's objective summaries are bridged right above recent messages in user_prompt)
+        # Relevant subjective person/group Wiki (current chat's objective summaries are bridged separately)
         if chat_id:
             if is_group:
                 c = self.ensure_chat(chat_id, is_group=True)
@@ -1062,14 +1070,14 @@ class MemorySystem:
             else:
                 pw = self._find_person_wiki(speaker_name, speaker_id or chat_id)
                 if pw:
-                    parts.append(f"### 我对「{speaker_name or chat_id[:10]}」的主观印象卡（基于客观相处形成的个人感受与评价）\n{pw}")
+                    parts.append(f"### 我对「{speaker_name or chat_id[:10]}」的印象档案\n{pw}")
 
-        # Only show wiki directory map once real entity pages exist beyond starter self/global
-        has_extra_wiki = any(self.people_dir.glob("*.md")) or any(self.groups_dir.glob("*.md"))
-        if has_extra_wiki:
-            w_idx = self._read_text_trim(self.wiki_dir / "index.md", 900)
-            if w_idx:
-                parts.append(f"### 记忆目录（需要查别人或旧事时可用 recall_memory）\n{w_idx}")
+        if not compact_for_chat:
+            has_extra_wiki = any(self.people_dir.glob("*.md")) or any(self.groups_dir.glob("*.md"))
+            if has_extra_wiki:
+                w_idx = self._read_text_trim(self.wiki_dir / "index.md", 700)
+                if w_idx:
+                    parts.append(f"### 记忆目录（可调 recall_memory 查询）\n{w_idx}")
 
         cross = self.get_recent_cross_chat_awareness(exclude_chat_id=chat_id)
         if cross:
