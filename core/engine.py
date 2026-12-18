@@ -801,10 +801,16 @@ class HumanAgentEngine:
                 if str(it.get("chat_id") or "") == str(chat_id) and str(it.get("thought") or "").strip()
             ][-3:]
             recent_thoughts_txt = "\n".join(peer_recent) if peer_recent else "（暂无）"
+            self_raw = ""
+            if hasattr(self.mem, "self_file") and self.mem.self_file.exists():
+                self_raw = self.mem._read_text_trim(self.mem.self_file, 160)
+            if not self_raw:
+                self_raw = (self.build_static_prefix() or "")[:180]
             prompt = self.prompts.render(
                 "chat.inner_thought",
+                self_brief=self_raw.strip() or "（当事人本人）",
                 speaker_name=speaker_name or "对方",
-                person_brief=(pw_clean[:420] if pw_clean else "（初识好友）"),
+                person_brief=(pw_clean[:460] if pw_clean else "（初识好友）"),
                 recent_thoughts=recent_thoughts_txt,
                 user_said=user_said[:180],
                 bot_said=bot_said[:220],
