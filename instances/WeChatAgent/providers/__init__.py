@@ -104,7 +104,7 @@ class ZImageTurboProvider:
             "height": height,
         }
         try:
-            async with httpx.AsyncClient(timeout=150.0) as c:
+            async with httpx.AsyncClient(timeout=240.0) as c:
                 r = await c.post(f"{self.base_url}/generate", json=payload)
                 if r.status_code == 200:
                     j = r.json() or {}
