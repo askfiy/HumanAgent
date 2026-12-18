@@ -586,10 +586,17 @@ class WorldEventsContext:
             if self.wallet_store and hasattr(self.wallet_store, "check_monthly_recurring"):
                 await self.wallet_store.check_monthly_recurring()
             for e in unseen[:3]:
+                res = await engine.record_event_thought(
+                    event_summary=str(e.get("summary") or "").strip(),
+                    event_time=str(e.get("time") or "").strip(),
+                    category=str(e.get("category") or "life").strip(),
+                )
+                thought_str = str(res.get("thought") or "").strip() if isinstance(res, dict) else ""
                 tx_label = ""
                 if self.wallet_store and hasattr(self.wallet_store, "settle_world_event"):
                     tx = await self.wallet_store.settle_world_event(
                         event_summary=str(e.get("summary") or "").strip(),
+                        inner_thought=thought_str,
                         event_date=str(e.get("date") or today_str()),
                         event_time=str(e.get("time") or "").strip(),
                         llm=env.get("llm"),
@@ -598,11 +605,6 @@ class WorldEventsContext:
                         d_val = float(tx["delta"])
                         sign = "+" if d_val >= 0 else "-"
                         tx_label = f"{sign}¥{abs(d_val):,.2f} · {tx.get('title', '')}"
-                res = await engine.record_event_thought(
-                    event_summary=str(e.get("summary") or "").strip(),
-                    event_time=str(e.get("time") or "").strip(),
-                    category=str(e.get("category") or "life").strip(),
-                )
                 if (isinstance(res, dict) and res.get("thought")) or tx_label:
                     # Persist directly onto the event record in YYYY/MM/DD.json so the world timeline keeps it permanently
                     td = str(e.get("date") or today_str())

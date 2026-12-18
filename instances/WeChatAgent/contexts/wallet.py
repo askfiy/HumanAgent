@@ -24,11 +24,12 @@ from core.protocols import ActionResult
 
 logger = logging.getLogger("wechat_agent.context.wallet")
 
-# Fast pre-filter: only invoke LLM settlement check when an event mentions money/buying/paying/receiving cues
+# Fast pre-filter: only invoke LLM settlement check when an event (or reaction) mentions spending/dining/commute/income cues
 _FINANCE_CUES_RE = re.compile(
     r"(买|付|花|刷卡|扫码|结账|转账|转入|到账|发工资|报销|红包|退款|充值|交房租|房租|"
-    r"外卖|拿铁|咖啡|奶茶|挂面|菜店|超市|便利店|早点|包子|打车|滴滴|地铁|高铁|车票|猫粮|罐头|"
-    r"体检|烤红薯|面馆|饭馆|聚餐|门票|电影票|药店|理发|快递费|话费|水电|元|块|￥|¥)"
+    r"外卖|拿铁|咖啡|奶茶|果茶|姜枣茶|挂面|菜店|超市|便利店|早点|包子|打车|滴滴|地铁|出站|进站|公交|单车|高铁|车票|"
+    r"猫粮|罐头|猫砂|体检|烤红薯|栗子|面馆|饭馆|小馆|馆子|餐馆|盖浇饭|炒饭|拉面|米粉|饺子|馄饨|火锅|烧烤|上桌|堂食|"
+    r"点单|拼单|下单|满减|聚餐|门票|电影票|药店|理发|快递费|话费|水电|水果|零食|面包|蛋糕|元|块|￥|¥)"
 )
 
 _DEFAULT_WALLET: dict[str, Any] = {
@@ -262,18 +263,21 @@ class WalletStore:
         self,
         *,
         event_summary: str,
+        inner_thought: str = "",
         event_date: str = "",
         event_time: str = "",
         llm: Any = None,
     ) -> dict[str, Any] | None:
-        """Checks if an objective world event involves the agent personally paying/receiving money and settles it."""
+        """Checks if an objective world event (+ her reaction) involves personally paying/receiving money and settles it."""
         txt = (event_summary or "").strip()
+        thought = (inner_thought or "").strip()
         if not txt or llm is None or self.prompts is None:
             return None
-        if not _FINANCE_CUES_RE.search(txt):
+        if not (_FINANCE_CUES_RE.search(txt) or (thought and _FINANCE_CUES_RE.search(thought))):
             return None
 
-        prompt = self.prompts.render("wallet.extract_tx_prompt", event_summary=txt[:460])
+        combined = txt[:460] + (f"\n【主角当时的决定/反应】\n{thought[:220]}" if thought else "")
+        prompt = self.prompts.render("wallet.extract_tx_prompt", event_summary=combined)
         if not prompt:
             return None
         try:
