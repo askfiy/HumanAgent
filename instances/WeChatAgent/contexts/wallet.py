@@ -127,7 +127,7 @@ class WalletStore:
         tail = f"今日已花 ¥{snap['today_spent']:,.2f}"
         if snap["today_income"] > 0:
             tail += f"、入账 ¥{snap['today_income']:,.2f}"
-        return f"我的钱包（每月15号发薪税前15000/实发约11850，每月20号交房租2500）：{'｜'.join(parts)}；{tail}"
+        return f"我的钱包（收入不固定，每月20号交房租2500）：{'｜'.join(parts)}；{tail}"
 
     async def check_monthly_recurring(self) -> list[dict[str, Any]]:
         """Auto-settles monthly salary (15th, gross 15000 / net ~11850) and rent (20th, -2500) once per month."""
@@ -141,7 +141,7 @@ class WalletStore:
 
         sal_day = int(rec_cfg.get("salary_day", 15))
         sal_key = f"salary:{ym}"
-        if day == sal_day and dt.hour >= 9 and sal_key not in settled:
+        if rec_cfg.get("salary_enabled", False) and day == sal_day and dt.hour >= 9 and sal_key not in settled:
             net = float(rec_cfg.get("salary_net", 11850.00))
             gross = float(rec_cfg.get("salary_gross", 15000.00))
             tx = await self.record_transaction(
@@ -199,7 +199,7 @@ class WalletStore:
         else:
             lines.append(f"- 个人可自由支配总计：¥{snap['personal_total']:,.2f}")
         lines.extend([
-            f"- 固定收支：每月15号发薪（税前15000/实发约11850），每月20号交房租（-2500）",
+            f"- 固定收支：收入不固定，每月20号交房租（-2500）",
             f"- 今日支出：¥{snap['today_spent']:,.2f} ｜ 今日入账：¥{snap['today_income']:,.2f}",
             "",
             f"【最近 {min(limit, len(snap['ledger']))} 笔账单流水】",
