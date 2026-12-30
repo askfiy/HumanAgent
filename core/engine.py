@@ -536,9 +536,14 @@ class HumanAgentEngine:
             def _make_handler(a: ActionProtocol):
                 async def _invoke(ctx: Any, args_json: str) -> str:
                     try:
-                        parsed = json.loads(args_json or "{}")
-                    except Exception:
-                        parsed = {}
+                        parsed = {} if args_json == "" else json.loads(args_json)
+                    except (ValueError, TypeError):
+                        return "参数解析失败，未执行动作"
+                    if not isinstance(parsed, dict):
+                        return "参数必须是 JSON 对象，未执行动作"
+                    required = (a.input_schema or {}).get("required", [])
+                    if any(key not in parsed for key in required):
+                        return "缺少必填参数，未执行动作"
                     res: ActionResult = await a.run(parsed, env)
                     if res.attachments:
                         collected_attachments.extend(res.attachments)
