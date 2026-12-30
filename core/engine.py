@@ -14,7 +14,7 @@ import random
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from agents import Agent, FunctionTool, ModelSettings, Runner
 from PIL import Image
@@ -481,34 +481,40 @@ class HumanAgentEngine:
                 )
             )
 
+        if scope in ("chat", "idle"):
+
             async def _start_bg_task(ctx: Any, args_json: str) -> str:
                 args = json.loads(args_json or "{}")
                 goal = str(args.get("goal") or "").strip()
                 if not goal:
-                    return "请提供具体要后台查阅的目标 goal（写清链接/文件/要看的内容）"
-                cid = str(env.get("chat_id") or "")
+                    return "请提供具体要在后台执行的目标 goal（写清要做什么、路径/链接和完成标准）"
+                cid = str(env.get("chat_id") or "") or "__idle__"
                 existing = self._bg_tasks.get(cid)
                 if existing and not existing.done():
-                    return "后台已经在翻查上一件事了，看完会自动发消息汇报，不用重复派发。"
+                    return "后台已经在跑上一个长任务了，完成后会自动回调汇报，不用重复派发。"
                 flags["background_task"] = goal
                 return (
-                    "已派发到后台异步查阅。你现在先自然简短回对方一句（比如“好，我先翻一下，看完跟你说”），"
-                    "后台真正翻完后会自动发新消息把结果汇报给对方。"
+                    "已挂起后台长任务（支持分段接力持续运行，不限任务类型）。"
+                    + (
+                        "你现在先自然简短回对方一句，后台跑完后会自动发新消息汇报结果。"
+                        if scope == "chat"
+                        else "后台跑完后会自动记录结果。"
+                    )
                 )
 
             raw_tools.append(
                 FunctionTool(
                     name="start_background_task",
                     description=(
-                        "派发异步后台查阅任务（看完后会自动发微信汇报给对方）："
-                        "当对方让你去读多个文件、翻整个 GitHub 仓库/长网页攻略，或说“看完告诉我”时调用。"
+                        "派发通用异步后台长任务（不限任务类型：写代码/跑测试/部署、多步调研、翻看仓库或长网页、整理内容等）："
+                        "挂到后台分段持续运行，完成后自动 callback 汇报结果，不阻塞当前聊天。"
                     ),
                     params_json_schema={
                         "type": "object",
                         "properties": {
                             "goal": {
                                 "type": "string",
-                                "description": "具体要后台查阅的目标，写清网址、路径和想看清的问题",
+                                "description": "后台长任务目标，写清要做什么、相关路径/链接及完成标准",
                             },
                         },
                         "required": ["goal"],
@@ -1399,27 +1405,20 @@ class HumanAgentEngine:
                 self_name=self.self_display_name,
                 speaker_name=speaker_name,
             )
-            worker_settings = ModelSettings(temperature=0.35, max_tokens=1600)
-            worker = Agent(
-                name="BackgroundWorker",
-                instructions=worker_instr,
-                model=self.llm.chat_model(),
-                model_settings=worker_settings,
-                tools=worker_tools,
-                mcp_servers=self._mcp_servers,
-            )
 
-            # Give BackgroundWorker recent chat context + recently mentioned/browsed URLs so it never loses the exact repo/link!
-            recent_for_bg = self.mem.get_short_messages(chat_id, limit=12)
-            recent_bg_txt = "\n".join(
-                f"[{m.get('time', '')}] {m.get('sender_name') or m.get('role', '')}: {m.get('text', '')}"
-                for m in recent_for_bg
-            )
+            # Give BackgroundWorker recent chat context + recently mentioned/browsed URLs
+            recent_bg_txt = ""
             url_set: list[str] = []
-            for m in reversed(self.mem.get_short_messages(chat_id, limit=40)):
-                for u in re.findall(r"https?://[^\s<>\"'（）()，。]+", str(m.get("text") or "")):
-                    if u not in url_set:
-                        url_set.append(u)
+            if chat_id and chat_id != "__idle__":
+                recent_for_bg = self.mem.get_short_messages(chat_id, limit=12)
+                recent_bg_txt = "\n".join(
+                    f"[{m.get('time', '')}] {m.get('sender_name') or m.get('role', '')}: {m.get('text', '')}"
+                    for m in recent_for_bg
+                )
+                for m in reversed(self.mem.get_short_messages(chat_id, limit=40)):
+                    for u in re.findall(r"https?://[^\s<>\"'（）()，。]+", str(m.get("text") or "")):
+                        if u not in url_set:
+                            url_set.append(u)
             try:
                 raw_path = self.mem._raw_path_for(today_str())
                 if raw_path.exists():
@@ -1433,40 +1432,204 @@ class HumanAgentEngine:
                             break
             except Exception:
                 pass
-            url_block = ("\n\n【近期聊天/浏览出现过的相关链接（优先直接打开对应真实链接）】\n" + "\n".join(f"- {u}" for u in url_set[:8])) if url_set else ""
-            worker_input = (
-                f"请认真完成以下查阅任务，并输出基于真实阅读结果的客观笔记：\n{goal}"
-                f"{url_block}"
-                f"\n\n【最近聊天上下文】\n{recent_bg_txt}"
-            )
-            findings = ""
-            try:
-                res = await Runner.run(worker, worker_input, max_turns=64)
-                findings = str(res.final_output or "").strip()
-            except Exception as e:
-                logger.warning("[%s] BackgroundWorker primary failed (%r), retrying fallback...", chat_id[:12], e)
-                try:
-                    fb_worker = Agent(
-                        name="BackgroundWorkerFallback",
-                        instructions=worker_instr,
-                        model=self.llm.chat_model(use_fallback=True),
-                        model_settings=worker_settings,
-                        tools=worker_tools,
-                        mcp_servers=self._mcp_servers,
+            url_block = ("\n\n【近期相关链接】\n" + "\n".join(f"- {u}" for u in url_set[:8])) if url_set else ""
+
+            # Codex-style continuous single while-loop with token-threshold in-place compaction & stall guard
+            tool_map: dict[str, FunctionTool] = {}
+            openai_tools: list[dict[str, Any]] = []
+            for t in worker_tools:
+                if isinstance(t, FunctionTool) and t.name != "search_tools":
+                    tool_map[t.name] = t
+                    openai_tools.append(
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": t.name,
+                                "description": t.description,
+                                "parameters": t.params_json_schema,
+                            },
+                        }
                     )
-                    res = await Runner.run(fb_worker, worker_input, max_turns=64)
-                    findings = str(res.final_output or "").strip()
-                except Exception as e2:
-                    logger.warning("[%s] BackgroundWorker fallback also failed (%r); sending graceful notice.", chat_id[:12], e2)
-                    findings = f"后台翻查时中途断掉了（原因：{type(e2).__name__}），没能把所有文件全汇总完，可以告诉我先重点看哪几个文件。"
+
+            initial_user_msg = (
+                f"【后台长任务目标】\n{goal}"
+                f"{url_block}"
+                + (f"\n\n【最近聊天上下文】\n{recent_bg_txt}" if recent_bg_txt else "")
+            )
+            messages: list[dict[str, Any]] = [
+                {"role": "system", "content": worker_instr},
+                {"role": "user", "content": initial_user_msg},
+            ]
+
+            def _estimate_chars(msgs: list[dict[str, Any]]) -> int:
+                total = 0
+                for m in msgs:
+                    total += len(str(m.get("content") or ""))
+                    for tc in (m.get("tool_calls") or []):
+                        fn = tc.get("function") or {}
+                        total += len(str(fn.get("name") or "")) + len(str(fn.get("arguments") or ""))
+                return total
+
+            async def _compact_in_place(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                if len(msgs) <= 10:
+                    return msgs
+                # Find a clean boundary near the tail so we never split assistant(tool_calls) from its tool responses
+                keep_start = max(2, len(msgs) - 8)
+                while keep_start > 2 and msgs[keep_start].get("role") == "tool":
+                    keep_start -= 1
+                if keep_start <= 3:
+                    return msgs
+                middle = msgs[2:keep_start]
+                digest_lines: list[str] = []
+                for m in middle:
+                    role = m.get("role")
+                    if role == "assistant" and m.get("tool_calls"):
+                        calls = ", ".join(
+                            f"{(tc.get('function') or {}).get('name')}({str((tc.get('function') or {}).get('arguments') or '')[:120]})"
+                            for tc in m["tool_calls"]
+                        )
+                        digest_lines.append(f"[assistant调用工具] {calls}")
+                    elif role == "tool":
+                        digest_lines.append(f"[tool返回] {str(m.get('content') or '')[:500]}")
+                    else:
+                        digest_lines.append(f"[{role}] {str(m.get('content') or '')[:400]}")
+                raw_digest = "\n".join(digest_lines)[-18000:]
+                compact_prompt = (
+                    "请把下面这段正在进行中的长任务历史工具调用压缩成一段极简客观的交接摘要（300~700字）：\n"
+                    "保留：已完成哪些步骤、修改/创建了哪些文件、已跑过哪些命令及真实输出、当前卡点与剩余待办；严禁编造。\n\n"
+                    f"{raw_digest}"
+                )
+                summary_txt = ""
+                try:
+                    c_resp = await self.llm.client.chat.completions.create(
+                        model=self.llm.compiler_model_name or self.llm.model_name,
+                        messages=[{"role": "user", "content": compact_prompt}],
+                        temperature=0.1,
+                        max_tokens=900,
+                    )
+                    summary_txt = str((c_resp.choices[0].message.content or "") if c_resp.choices else "").strip()
+                except Exception as ce:
+                    logger.warning("[%s] Background compaction failed (%r), using deterministic tail.", chat_id[:12], ce)
+                if not summary_txt:
+                    summary_txt = raw_digest[-2500:]
+                compacted_msg = {
+                    "role": "user",
+                    "content": f"【前序长任务过程已自动压缩交接（上下文清理完成，请接着往下做）】\n{summary_txt}",
+                }
+                logger.info("[%s] Background compacted %d middle msgs -> %d chars", chat_id[:12], len(middle), len(summary_txt))
+                return [msgs[0], msgs[1], compacted_msg] + msgs[keep_start:]
+
+            COMPACT_CHAR_THRESHOLD = 120_000
+            MAX_WALL_SEC = 4 * 3600  # 4 hours safety ceiling
+            start_ts = time.time()
+            turn_idx = 0
+            last_call_sig = ""
+            repeat_sig_count = 0
+            findings = ""
+
+            while True:
+                if time.time() - start_ts > MAX_WALL_SEC:
+                    findings = f"后台长任务已连续运行超过 4 小时（共 {turn_idx} 轮），已自动暂停并汇报当前进度。"
+                    break
+
+                if _estimate_chars(messages) > COMPACT_CHAR_THRESHOLD:
+                    messages = await _compact_in_place(messages)
+
+                turn_idx += 1
+                resp = None
+                last_err: Exception | None = None
+                models_to_try = [self.llm.model_name]
+                if self.llm.fallback_model_name and self.llm.fallback_model_name not in models_to_try:
+                    models_to_try.append(self.llm.fallback_model_name)
+
+                for m_name in models_to_try:
+                    try:
+                        kwargs: dict[str, Any] = {
+                            "model": m_name,
+                            "messages": messages,
+                            "temperature": 0.3,
+                            "max_tokens": 1800,
+                        }
+                        if openai_tools:
+                            kwargs["tools"] = openai_tools
+                        eb = self.llm.extra_body("low") if m_name == self.llm.model_name else None
+                        if eb:
+                            kwargs["extra_body"] = eb
+                        resp = await self.llm.client.chat.completions.create(**kwargs)
+                        break
+                    except Exception as e:
+                        last_err = e
+                        logger.warning("[%s] Background turn %d (%s) failed: %r", chat_id[:12], turn_idx, m_name, e)
+
+                if resp is None or not resp.choices:
+                    findings = f"后台长任务在第 {turn_idx} 轮请求模型失败（{type(last_err).__name__ if last_err else 'Empty'}），已中止。"
+                    break
+
+                msg = resp.choices[0].message
+                tool_calls = list(msg.tool_calls or [])
+                if not tool_calls:
+                    findings = str(msg.content or "").strip()
+                    logger.info("[%s] Background task naturally completed in %d turns.", chat_id[:12], turn_idx)
+                    break
+
+                assistant_entry: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": msg.content or "",
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments or "{}",
+                            },
+                        }
+                        for tc in tool_calls
+                    ],
+                }
+                messages.append(assistant_entry)
+
+                call_sigs: list[str] = []
+                for tc in tool_calls:
+                    t_name = tc.function.name
+                    t_args = tc.function.arguments or "{}"
+                    call_sigs.append(f"{t_name}:{t_args}")
+                    fn_tool = tool_map.get(t_name)
+                    if fn_tool is None:
+                        t_out = f"未知工具: {t_name}"
+                    else:
+                        try:
+                            t_out = str(await fn_tool.on_invoke_tool(None, t_args))
+                        except Exception as te:
+                            t_out = f"工具 {t_name} 执行异常: {te}"
+                    if len(t_out) > 8000:
+                        t_out = t_out[:2500] + "\n...[中间输出过长已截断]...\n" + t_out[-5000:]
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": t_out,
+                        }
+                    )
+
+                cur_sig = "|".join(call_sigs)
+                if cur_sig == last_call_sig:
+                    repeat_sig_count += 1
+                else:
+                    last_call_sig = cur_sig
+                    repeat_sig_count = 0
+                if repeat_sig_count >= 4:
+                    logger.warning("[%s] Background stall guard triggered at turn %d", chat_id[:12], turn_idx)
+                    findings = f"后台长任务连续 5 轮重复相同调用（{call_sigs[0][:80]}），已触发防死循环熔断并汇报当前状态。"
+                    break
 
             if not findings:
-                findings = "刚才尝试打开查看，但暂时没读到有效正文内容。"
+                findings = "后台长任务已执行完毕，但未产生文本输出。"
 
             logger.info("[%s] Background task finished (%d chars), firing proactive callback...", chat_id[:12], len(findings))
-            await self.mem.append_raw_note("background_task", f"后台查阅({goal[:60]})：{findings[:360]}")
+            await self.mem.append_raw_note("background_task", f"后台任务({goal[:60]})：{findings[:360]}")
 
-            if not self.channel:
+            if not self.channel or chat_id == "__idle__":
                 return
 
             # Acquire chat lock only for the final proactive callback so we never collide with live replies
@@ -1495,7 +1658,7 @@ class HumanAgentEngine:
                     findings=findings[:2000],
                     speaker_name=speaker_name,
                 )
-                cb_input = f"【最近聊天记录】\n{recent_lines}\n\n现在后台已经看完了，请主动发 1~3 条自然微信消息把真实看到的跟「{speaker_name}」说一下："
+                cb_input = f"【最近聊天记录】\n{recent_lines}\n\n现在后台长任务已经跑完了，请主动发 1~3 条自然微信消息把真实结果跟「{speaker_name}」说一下："
                 cb_settings = ModelSettings(temperature=0.72, top_p=0.86, max_tokens=900)
                 cb_agent = Agent(
                     name="BackgroundCallbackResponder",
@@ -1675,13 +1838,29 @@ class HumanAgentEngine:
         )
 
         try:
-            res = await Runner.run(agent, self.prompts.render("idle_wake.user_prompt"), max_turns=6)
+            res = await Runner.run(agent, self.prompts.render("idle_wake.user_prompt"), max_turns=16)
             summary = str(res.final_output or "").strip()
         except Exception as e:
             logger.warning("[IdleWake] failed: %r", e)
             # Push next check back 30 min on transient error
             await self.mem.postpone_wake_after_chat(min_minutes=30)
             return ""
+
+        # Optional async background task launched from idle_wake
+        bg_goal = str(flags.get("background_task") or "").strip()
+        if bg_goal:
+            existing_bg = self._bg_tasks.get("__idle__")
+            if not existing_bg or existing_bg.done():
+                bg_task = asyncio.create_task(
+                    self._run_background_task_and_callback(
+                        chat_id="__idle__",
+                        is_group=False,
+                        speaker_id="",
+                        speaker_name=self.self_display_name,
+                        goal=bg_goal,
+                    )
+                )
+                self._bg_tasks["__idle__"] = bg_task
 
         # If model forgot to call update_now, still advance wake clock gracefully (35-55 min)
         if not flags.get("updated_now"):

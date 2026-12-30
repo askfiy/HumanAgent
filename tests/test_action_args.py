@@ -10,7 +10,7 @@ class ActionArgs(unittest.IsolatedAsyncioTestCase):
     async def test_dispatch(self):
         # Isolate the nested factory without starting messaging services.
         src = Path(__file__).resolve().parents[1] / 'core/engine.py'
-        tree = ast.parse(src.read_text())
+        tree = ast.parse(src.read_text(encoding="utf-8"))
         factory, = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == '_make_handler']
         ns = dict(json=json, ActionProtocol=object, Any=object, env=object(), collected_attachments=[], flags={})
         exec(compile(ast.Module(body=[factory], type_ignores=[]), str(src), 'exec'), ns)

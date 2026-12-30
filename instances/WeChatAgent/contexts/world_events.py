@@ -170,12 +170,12 @@ class WorldEventsContext:
         weather_ctx: Any = None,
         signals_ctx: Any = None,
         wallet_store: Any = None,
-        max_per_day: int = 16,
+        max_per_day: int = 4,
         max_scene_per_day: int = 24,
-        max_active_arcs: int = 3,
+        max_active_arcs: int = 2,
         major_cooldown_days: int = 21,
-        daily_min_gap_min: float = 57.0,
-        daily_max_gap_min: float = 63.0,
+        daily_min_gap_min: float = 180.0,
+        daily_max_gap_min: float = 300.0,
         scene_min_gap_min: float = 14.0,
         scene_max_gap_min: float = 16.0,
     ) -> None:
@@ -461,7 +461,7 @@ class WorldEventsContext:
                     chosen_mode = "scene"
                 elif self._should_roll_daily(now_md):
                     cand_arc = self._pick_advanceable_arc()
-                    if cand_arc and random.random() < 0.40:
+                    if cand_arc and random.random() < 0.75:
                         chosen_mode = "arc_advance"
                         target_arc = cand_arc
                     else:

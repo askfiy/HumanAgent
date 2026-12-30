@@ -171,7 +171,7 @@ class TakePhotoAction:
                 "description": (
                     "写给生图模型的简洁**英文**画面描述（与本地 LoRA 训练集完全同分布，画质和人脸最稳！）："
                     "① **凡是你本人出镜（自拍/抓拍/和猫合照），必须以 `xiaoxiao_girl, a 26-year-old Chinese woman, ` 开头**，并设 `with_self=true`；纯风景/美食/单拍猫（写 `a chubby orange-and-white tabby cat`）绝不写 `xiaoxiao_girl`，并设 `with_self=false`。"
-                    "② **镜头构图（人脸最稳！）**：优先拍**胸上/半身自然抓拍**（`chest-up candid portrait`、`medium waist-up candid shot`、`relaxed 3/4 angle handheld selfie`，画面里带点环境、杯子或猫咪，**少拍极端正脸怼脸大头照**以免畸变跑脸）；仅展示全身穿搭时才偶尔写 `full-body mirror selfie`。"
+                    "② **镜头构图（人脸最稳，完全禁止对镜拍！）**：优先拍**胸上/半身自然抓拍**（`chest-up candid portrait`、`medium waist-up candid shot`、`relaxed 3/4 angle handheld selfie`，画面里带点环境、杯子或猫咪，**少拍极端正脸怼脸大头照**以免畸变跑脸）；展示全身穿搭时一律用手机支架定时抓拍（`full-body candid shot taken on tripod timer`），**严禁出现 `mirror` / `mirror selfie` / 对镜拍**。"
                     "③ **表情自然对称（严防大小眼/五官畸变！）**：每张图只写**一个**干净自然的单一神态，严禁把多种矛盾表情混在一起、严禁写 `wink / squinting / one eye closed / puffed cheeks + smile`！优先轮换：`calm off-camera gaze`、`relaxed 3/4 side profile daydreaming`、`soft natural smile`、`bright candid laugh`、`gentle downward gaze looking at cat/coffee`、`subtle cute pout looking slightly aside`、`cool relaxed neutral expression`。"
                     "④ **防穿帮**：程序员看代码/接口文档都在电脑里，绝不画纸质文件或乱码文字屏幕；若重发相册原图则改填 `reuse_photo_id`。"
                 ),
@@ -299,9 +299,13 @@ class TakePhotoAction:
             q = re.sub(r"崔晓晓|晓晓", "", q).strip("，, ")
             # Never leave negative smile words in CFG=1.0 prompts
             q = re.sub(r"(?:故意|刻意)?(?:没|不|没有)笑", "calm relaxed neutral expression", q)
-            if "mirror" not in q.lower() and "镜" not in q:
-                q = re.sub(r"(?:单手|双手)?(?:举着|拿着|手持|端着|对着)(?:iPhone|手机)(?:前置(?:摄像头)?)?", "", q)
-                q = re.sub(r"[，,]{2,}", ", ", q).strip("，, ")
+            # Completely ban mirror selfies at prompt-sanitization level too
+            q = re.sub(r"\bfull[-\s]*body\s+mirror\s+selfie\b", "full-body candid shot taken on tripod timer", q, flags=re.I)
+            q = re.sub(r"\bmirror\s+selfie\b", "candid 3/4 angle handheld smartphone portrait", q, flags=re.I)
+            q = re.sub(r"\b(?:in\s+front\s+of\s+(?:a\s+|the\s+)?|facing\s+(?:a\s+|the\s+)?)?mirrors?\b", "", q, flags=re.I)
+            q = re.sub(r"(?:对着|站在)?镜子(?:前|里)?(?:自)?拍|对镜(?:自)?拍", "手机自然抓拍", q)
+            q = re.sub(r"(?:单手|双手)?(?:举着|拿着|手持|端着|对着)(?:iPhone|手机)(?:前置(?:摄像头)?)?", "", q)
+            q = re.sub(r"[，,]{2,}", ", ", q).strip("，, ")
             if not re.match(r"^a\s+26-year-old\s+Chinese\s+woman", q, flags=re.I):
                 q = f"a 26-year-old Chinese woman, {q}"
             if not re.search(r"\b(hair|ponytail|bun|braid)\b|头发|长发|马尾|丸子头", q, flags=re.I):

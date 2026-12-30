@@ -65,7 +65,6 @@ actions:
   - web_search
   - use_browser
   - moltbook
-  - my_workspace
   - vm_shell
   - check_wallet
   - check_life_info

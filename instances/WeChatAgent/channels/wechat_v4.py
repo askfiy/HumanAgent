@@ -207,24 +207,50 @@ class WeChatV4Channel:
         await self._on_event(inbound)
 
     async def _parse_appmsg_xml(self, raw: str) -> str:
-        def _tag(tag: str) -> str:
-            m = re.search(rf"<{tag}>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</{tag}>", raw, re.S)
+        if not raw.lstrip().startswith("<"):
+            return raw
+
+        def _tag(tag: str, src: str = raw) -> str:
+            m = re.search(rf"<{tag}>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</{tag}>", src, re.S)
             return re.sub(r"<[^>]+>", "", m.group(1)).strip() if m else ""
 
+        app_type = _tag("type")
         title = _tag("title")
-        m_ref = re.search(r"<refermsg>.*?<content>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</content>.*?</refermsg>", raw, re.S)
-        if title and m_ref:
-            q_txt = re.sub(r"<[^>]+>", "", m_ref.group(1)).strip()[:80]
-            return f"（引用「{q_txt}」）{title}"
+
+        # 1. Quote / Reply (<refermsg> or <type>57</type>)
+        m_ref_blk = re.search(r"<refermsg>(.*?)</refermsg>", raw, re.S)
+        if title and m_ref_blk:
+            ref_blk = m_ref_blk.group(1)
+            ref_name = _tag("displayname", ref_blk)
+            ref_type = _tag("type", ref_blk)
+            q_txt = _tag("content", ref_blk)
+            if not q_txt:
+                if ref_type == "3":
+                    q_txt = "[图片]"
+                elif ref_type == "34":
+                    q_txt = "[语音]"
+                elif ref_type == "47":
+                    q_txt = "[动画表情]"
+            q_txt = q_txt[:160]
+            who = f" {ref_name}" if ref_name else ""
+            return f"（引用{who}：「{q_txt}」）{title}"
+
+        # 2. Forwarded chat history (<type>19</type>) — preserve full conversation lines
+        if app_type == "19" or "<recorditem>" in raw:
+            des_full = _tag("des")[:1200]
+            hdr = title or "聊天记录"
+            return f"[转发{hdr}]\n{des_full}" if des_full else f"[转发{hdr}]"
+
+        # 3. Shared link / card
         if title:
-            des = _tag("des")[:120]
+            des = _tag("des")[:160]
             url = _tag("url").replace("&amp;", "&")
             extra = ""
             if url and len(des) < 35:
                 fetched = await _fetch_link_summary(url)
                 if fetched and fetched not in des:
                     extra = fetched
-            detail = "；".join(x for x in (des, extra) if x)[:200]
+            detail = "；".join(x for x in (des, extra) if x)[:240]
             return f"[分享卡片] 标题「{title[:90]}」" + (f"｜内容摘要：{detail}" if detail else "")
         return "[收到一条卡片/文件消息]"
 
